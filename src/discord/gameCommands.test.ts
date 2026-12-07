@@ -396,3 +396,47 @@ describe('handleVote via registerGameCommands', () => {
     expect(roundResolutions).toHaveLength(1);
   });
 });
+
+describe('/start with intro-only people (ORD-1895)', () => {
+  it('8 in the thread, 2 intro: 6 are ranked candidates, intro people vote but have no button', async () => {
+    const discord = fakeDiscord();
+    const sb = fakeSupabase({
+      results: {
+        ...sessionInsertOk,
+        'discord_fractal_rounds.select': { data: { id: 'round-1' }, error: null },
+      },
+    });
+    const ids = ['100000000000000001', '100000000000000002', 'p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+    const thread = discord.makeThread({ id: 'thread-intro', members: ids.map((id) => ({ id })) });
+    const client = discord.makeClient();
+    registerGameCommands(client, sb as never);
+    await discord.dispatch(
+      client,
+      discord.makeChatInputInteraction({ meetingNumber: 7, channel: thread, intro: '<@100000000000000001> <@!100000000000000002>' }),
+    );
+
+    // Roster rows: 6 candidates, then 2 intro rows tagged sources=['intro'].
+    const rosterInserts = sb.calls.filter((c) => c.table === 'discord_roster' && c.op === 'insert');
+    expect(rosterInserts).toHaveLength(2);
+    const candidateRows = rosterInserts[0].payload as { discord_id: string }[];
+    const introRows = rosterInserts[1].payload as { discord_id: string; sources: string[] }[];
+    expect(candidateRows.map((r) => r.discord_id)).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+    expect(introRows.map((r) => r.discord_id)).toEqual(['100000000000000001', '100000000000000002']);
+    expect(introRows.every((r) => r.sources.includes('intro'))).toBe(true);
+    const session = sb.calls.find((c) => c.table === 'fractal_sessions' && c.op === 'insert');
+    expect((session?.payload as { participant_count: number }).participant_count).toBe(6);
+
+    // An intro person's vote is accepted and recorded.
+    await discord.dispatch(
+      client,
+      discord.makeButtonInteraction({
+        customId: 'fractal_vote:thread-intro:p1',
+        userId: '100000000000000001',
+        channel: thread,
+      }),
+    );
+    expect(
+      sb.calls.filter((c) => c.table === 'discord_fractal_votes' && c.op === 'upsert'),
+    ).toHaveLength(1);
+  });
+});

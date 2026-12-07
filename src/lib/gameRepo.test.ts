@@ -357,3 +357,36 @@ describe('loadSessionByThread - restored roster guards', () => {
     await expect(loadSessionByThread(sb as never, 't1')).rejects.toThrow(/sess-ghost/);
   });
 });
+
+describe('intro-only voters survive a restart (ORD-1895)', () => {
+  it('rehydrates sources=intro rows as voters, not candidates, and skips the 6-candidate guard for them', async () => {
+    const mk = (id: string, intro: boolean) => ({
+      discord_id: id,
+      display_name: id,
+      wallet_address: null,
+      is_async: false,
+      sources: intro ? ['intro'] : ['thread'],
+    });
+    const rows = [
+      ...['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id) => mk(id, false)),
+      mk('i1', true),
+      mk('i2', true),
+    ];
+    const sb = fakeSupabase({
+      results: {
+        'fractal_sessions.select': {
+          data: { id: 's1', meeting_number: 1, group_number: '1', thread_id: 't1', status: 'active' },
+          error: null,
+        },
+        'discord_roster.select': { data: rows, error: null },
+        'discord_fractal_rounds.select': { data: [], error: null },
+      },
+    });
+    const loaded = await loadSessionByThread(sb as never, 't1');
+    expect(loaded?.state.participants.map((p) => p.discordId)).toEqual([
+      'p1', 'p2', 'p3', 'p4', 'p5', 'p6',
+    ]);
+    expect(loaded?.state.introVoters?.map((p) => p.discordId)).toEqual(['i1', 'i2']);
+    expect(votesNeeded(loaded!.state)).toBe(5);
+  });
+});
