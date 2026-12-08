@@ -103,6 +103,14 @@ describe('startCommand', () => {
     expect(meetingOption?.required).toBe(true);
   });
 
+  it('the meeting option has a minimum of 1 so Discord rejects 0 and negatives', () => {
+    const json = startCommand.toJSON();
+    const meetingOption = json.options?.find((o) => o.name === 'meeting') as
+      | { min_value?: number }
+      | undefined;
+    expect(meetingOption?.min_value).toBe(1);
+  });
+
   it('is not runnable by every member', () => {
     // /start writes fractal_sessions and fractal_scores rows, which are the
     // same rows a human reads when building an onchain award proposal.
@@ -125,6 +133,26 @@ describe('startCommand', () => {
 const sessionInsertOk = { 'fractal_sessions.insert': { data: { id: 'session-1' }, error: null } };
 
 describe('handleStart via registerGameCommands', () => {
+  it.each([0, -5])('rejects meeting number %i server-side and writes nothing', async (bad) => {
+    const discord = fakeDiscord();
+    const sb = fakeSupabase({ results: sessionInsertOk });
+    const thread = discord.makeThread({
+      id: 'thread-bad',
+      members: [{ id: 'v1' }, { id: 'v2' }, { id: 'v3' }],
+    });
+    const interaction = discord.makeChatInputInteraction({ meetingNumber: bad, channel: thread });
+
+    const client = discord.makeClient();
+    registerGameCommands(client, sb as never);
+    await discord.dispatch(client, interaction);
+
+    const editReplies = discord.calls.filter((c) => c.type === 'editReply');
+    expect(editReplies).toHaveLength(1);
+    expect(String(editReplies[0].content)).toContain('Meeting number must be');
+    expect(sb.calls.filter((c) => c.table === 'fractal_sessions')).toHaveLength(0);
+    expect(discord.calls.filter((c) => c.type === 'send')).toHaveLength(0);
+  });
+
   it('6 or fewer participants: one session, in the current thread, no threads created', async () => {
     const discord = fakeDiscord();
     const sb = fakeSupabase({ results: sessionInsertOk });

@@ -37,7 +37,14 @@ export const startCommand = new SlashCommandBuilder()
   // permission to "runs fractals"; a dedicated facilitator role can replace it.
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageThreads)
   .addIntegerOption((o) =>
-    o.setName('meeting').setDescription('Fractal number, e.g. 111').setRequired(true),
+    o
+      .setName('meeting')
+      .setDescription('Fractal number, e.g. 111')
+      // v1 took this typed number on trust. 0 or a negative number would be
+      // written into fractal_sessions as a real meeting. Discord enforces the
+      // minimum client-side; handleStart re-checks it server-side.
+      .setMinValue(1)
+      .setRequired(true),
   )
   .addStringOption((o) =>
     o
@@ -69,6 +76,13 @@ async function handleStart(
   await interaction.deferReply();
   const meetingNumber = interaction.options.getInteger('meeting', true);
   const groupOption = interaction.options.getString('group');
+
+  if (!Number.isSafeInteger(meetingNumber) || meetingNumber < 1) {
+    await interaction.editReply(
+      `Meeting number must be a whole number of 1 or more (got ${meetingNumber}). Nothing was started.`,
+    );
+    return;
+  }
 
   const channel = interaction.channel;
   if (!channel || !channel.isThread()) {
