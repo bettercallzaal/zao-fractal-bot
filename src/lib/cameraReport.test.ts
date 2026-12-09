@@ -73,12 +73,13 @@ describe('R3 camera on the whole time they were present', () => {
 });
 
 describe('readAllPages: the camera report never runs on a partial event list', () => {
-  const pager = (total: number, fail?: number) => {
+  const pager = (total: number, fail?: number, serverCap = Infinity) => {
     const calls: Array<[number, number]> = [];
     const fetch = async (from: number, to: number) => {
       calls.push([from, to]);
       if (fail !== undefined && from >= fail) return { data: null, error: { message: 'boom' } };
-      const rows = Array.from({ length: Math.max(0, Math.min(to, total - 1) - from + 1) }, (_, i) => from + i);
+      const last = Math.min(to, total - 1, from + serverCap - 1);
+      const rows = Array.from({ length: Math.max(0, last - from + 1) }, (_, i) => from + i);
       return { data: rows, error: null };
     };
     return { calls, fetch };
@@ -90,13 +91,20 @@ describe('readAllPages: the camera report never runs on a partial event list', (
     expect(rows.length).toBe(25_001);
     expect(rows[0]).toBe(0);
     expect(rows[25_000]).toBe(25_000);
-    expect(p.calls.length).toBe(26);
+    expect(p.calls.length).toBe(27);
   });
 
   it('an exact multiple of the page size stops on the empty page', async () => {
     const p = pager(2000);
     expect((await readAllPages(p.fetch, 1000)).length).toBe(2000);
     expect(p.calls).toEqual([[0, 999], [1000, 1999], [2000, 2999]]);
+  });
+
+  it('a server cap below the page size does not end the read early: 1,200 rows, 500 per response', async () => {
+    const p = pager(1200, undefined, 500);
+    const rows = await readAllPages(p.fetch, 1000);
+    expect(rows).toEqual(Array.from({ length: 1200 }, (_, i) => i));
+    expect(p.calls).toEqual([[0, 999], [500, 1499], [1000, 1999], [1200, 2199]]);
   });
 
   it('no rows: one call, empty list', async () => {

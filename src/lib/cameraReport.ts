@@ -100,17 +100,19 @@ export type PageFetcher<T> = (from: number, to: number) => Promise<{ data: T[] |
 
 /**
  * Read every row of an ordered query, page by page, until a page comes back
- * short. A failed page throws: the report never runs on a partial event list
- * (Supabase caps one response, so a single capped read can drop events).
+ * empty. The next page starts after the rows actually returned, so a server
+ * that caps a response below pageSize cannot end the read early. A failed
+ * page throws: the report never runs on a partial event list.
  */
 export async function readAllPages<T>(fetchPage: PageFetcher<T>, pageSize = 1000): Promise<T[]> {
   if (!Number.isInteger(pageSize) || pageSize < 1) throw new RangeError(`pageSize must be a positive integer, got ${pageSize}`);
   const rows: T[] = [];
-  for (let from = 0; ; from += pageSize) {
+  for (let from = 0; ; ) {
     const { data, error } = await fetchPage(from, from + pageSize - 1);
     if (error) throw new Error(`event read failed at rows ${from}-${from + pageSize - 1}: ${error.message}`);
     const page = data ?? [];
+    if (page.length === 0) return rows;
     rows.push(...page);
-    if (page.length < pageSize) return rows;
+    from += page.length;
   }
 }

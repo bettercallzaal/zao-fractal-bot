@@ -22,7 +22,8 @@ if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
 // the window is still present at its start, so earlier events are needed.
 // Read in pages so no event is dropped: one Supabase response is capped, so a
 // single .limit() read could silently miss later events. Ordered by created_at
-// then id so pages never overlap or skip rows that share a timestamp.
+// then id so pages never overlap or skip rows that share a timestamp. Run it
+// after the session: rows inserted inside the window during the read could shift pages.
 const data = await readAllPages(async (from, to) => {
   let q = getSupabaseClient()
     .from('discord_bot_events')
