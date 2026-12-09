@@ -45,15 +45,18 @@ export type VoteRule = 'strict_majority' | 'half_first';
 export const DEFAULT_VOTE_RULE: VoteRule = 'strict_majority';
 
 /** Read VOTE_RULE at call time. Unset or empty means the default. An unknown
- * value throws rather than silently falling back, so a typo cannot make a
- * test run play under the wrong rule. */
+ * value also falls back to the default, with a warning, so a typo never stops
+ * votes in a live room (it is read on every vote). The warning names the bad
+ * value so a test run can see it is not on half_first. */
 export function getVoteRule(
   env: Record<string, string | undefined> = process.env,
+  warn: (msg: string) => void = (msg) => console.warn(msg),
 ): VoteRule {
   const raw = (env.VOTE_RULE ?? '').trim();
   if (raw === '') return DEFAULT_VOTE_RULE;
   if (raw === 'strict_majority' || raw === 'half_first') return raw;
-  throw new RangeError(
-    `VOTE_RULE must be strict_majority or half_first, got "${raw}"`,
+  warn(
+    `VOTE_RULE must be strict_majority or half_first, got "${raw}"; using ${DEFAULT_VOTE_RULE}`,
   );
+  return DEFAULT_VOTE_RULE;
 }

@@ -59,9 +59,10 @@ FRACTAL_VOICE_CHANNEL_IDS=<the test voice channel id>
 Restart the v2 bot after setting them. `FRACTAL_VOICE_CHANNEL_IDS` limits camera
 tracking to the test voice channel (empty tracks every voice channel).
 
-A typo in the value (for example `VOTE_RULE=half`) makes the first vote fail
-with an error instead of silently playing the default rule. If votes error,
-check the spelling first.
+A typo in the value (for example `VOTE_RULE=half`) falls back to the default
+rule, strict_majority, and the bot log shows a warning naming the bad value.
+Votes keep working, but the test is then NOT on half_first: before round 1,
+check the log has no VOTE_RULE warning.
 
 ## Script (15-20 minutes)
 

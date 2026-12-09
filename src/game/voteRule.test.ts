@@ -22,9 +22,16 @@ describe('VOTE_RULE config', () => {
     expect(getVoteRule({})).toBe('strict_majority');
     expect(getVoteRule({ VOTE_RULE: '' })).toBe('strict_majority');
   });
-  it('accepts half_first and rejects typos loudly', () => {
+  it('accepts half_first', () => {
     expect(getVoteRule({ VOTE_RULE: 'half_first' })).toBe('half_first');
-    expect(() => getVoteRule({ VOTE_RULE: 'half' })).toThrow(RangeError);
+  });
+  it('falls back to strict_majority on a typo, with a warning naming it', () => {
+    const warnings: string[] = [];
+    expect(getVoteRule({ VOTE_RULE: 'half' }, (m) => warnings.push(m))).toBe(
+      'strict_majority',
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('"half"');
   });
 });
 
