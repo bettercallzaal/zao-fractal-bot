@@ -1,3 +1,5 @@
+import type { VoteRule } from '@fractalbot/shared';
+
 // Elimination-voting mechanic carried forward from fractalbotapril2026
 // (cogs/fractal/group.py) - proven in production, kept as pure/testable
 // functions here instead of buried in a stateful Discord event handler.
@@ -35,4 +37,19 @@ export function findRoundWinner(
     if (votes >= threshold) return candidateId;
   }
   return null;
+}
+
+/** half_first rule (ORD-1975 test run): half of the voters, rounded up.
+ * 2 of 3, 2 of 4, 3 of 5, 3 of 6. Unlike majorityThreshold, two candidates can
+ * both reach it in a split group, so the rule needs an order: the first to
+ * reach it wins (see castVote). */
+export function halfThreshold(groupSize: number): number {
+  if (groupSize < 1) {
+    throw new RangeError(`groupSize must be >= 1, got ${groupSize}`);
+  }
+  return Math.ceil(groupSize / 2);
+}
+
+export function thresholdFor(rule: VoteRule, groupSize: number): number {
+  return rule === 'half_first' ? halfThreshold(groupSize) : majorityThreshold(groupSize);
 }

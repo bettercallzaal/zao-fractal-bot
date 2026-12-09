@@ -34,3 +34,26 @@ export const ASYNC_WINDOW_HOURS = 12;
 
 export const STARTING_LEVEL = 6;
 export const ENDING_LEVEL = 1;
+
+/** How a rank is decided. `strict_majority` is the live rule: floor(n/2)+1,
+ * everyone must vote, no tie break (Zaal 2026-09-01). `half_first` is the
+ * v2 TEST RUN rule (ORD-1975, Zaal 2026-12-08): ceil(n/2) of the voters, and
+ * the first candidate to reach it locks the rank at that vote. Default is
+ * strict_majority; nothing changes unless VOTE_RULE=half_first is set. */
+export type VoteRule = 'strict_majority' | 'half_first';
+
+export const DEFAULT_VOTE_RULE: VoteRule = 'strict_majority';
+
+/** Read VOTE_RULE at call time. Unset or empty means the default. An unknown
+ * value throws rather than silently falling back, so a typo cannot make a
+ * test run play under the wrong rule. */
+export function getVoteRule(
+  env: Record<string, string | undefined> = process.env,
+): VoteRule {
+  const raw = (env.VOTE_RULE ?? '').trim();
+  if (raw === '') return DEFAULT_VOTE_RULE;
+  if (raw === 'strict_majority' || raw === 'half_first') return raw;
+  throw new RangeError(
+    `VOTE_RULE must be strict_majority or half_first, got "${raw}"`,
+  );
+}
