@@ -94,3 +94,23 @@ function clippedCameraMs(
   if (on !== null) total += Math.max(0, to - on);
   return total;
 }
+
+/** One page of rows from an ordered query: rows from..to inclusive, or an error. */
+export type PageFetcher<T> = (from: number, to: number) => Promise<{ data: T[] | null; error: { message: string } | null }>;
+
+/**
+ * Read every row of an ordered query, page by page, until a page comes back
+ * short. A failed page throws: the report never runs on a partial event list
+ * (Supabase caps one response, so a single capped read can drop events).
+ */
+export async function readAllPages<T>(fetchPage: PageFetcher<T>, pageSize = 1000): Promise<T[]> {
+  if (!Number.isInteger(pageSize) || pageSize < 1) throw new RangeError(`pageSize must be a positive integer, got ${pageSize}`);
+  const rows: T[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await fetchPage(from, from + pageSize - 1);
+    if (error) throw new Error(`event read failed at rows ${from}-${from + pageSize - 1}: ${error.message}`);
+    const page = data ?? [];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+}
