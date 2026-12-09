@@ -2,8 +2,8 @@
   "provenance": {
     "sourceHost": "efsxtoxvigqowjhgcbiz.supabase.co",
     "projectRef": "efsxtoxvigqowjhgcbiz",
-    "fetchedAtUtc": "2026-09-08",
-    "recheckBy": "2026-12-07",
+    "fetchedAtUtc": "2026-12-09",
+    "recheckBy": "2027-03-09",
     "note": "Column names and PostgREST formats only - column existence coverage, not not-null or CHECK enforcement. See scripts/refresh-zaoos-schema.mjs and PARTIALLY_COVERED_TABLES in src/lib/testing/schemaFromMigrations.ts."
   },
   "tables": {
@@ -56,6 +56,9 @@
         },
         "status": {
           "format": "text"
+        },
+        "meeting_number": {
+          "format": "integer"
         }
       }
     },
