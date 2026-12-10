@@ -33,6 +33,8 @@ export async function startFractal(
     meetingNumber: number;
     groupNumber: string;
     participants: Participant[];
+    /** Intro-only people: vote on the ranking, never ranked or submitted. */
+    introVoters?: Participant[];
   },
   ctx: GameActionContext,
 ): Promise<{ sessionId: string; state: GameState; votesNeeded: number }> {
@@ -41,6 +43,7 @@ export async function startFractal(
     meetingNumber: params.meetingNumber,
     groupNumber: params.groupNumber,
     participants: params.participants,
+    introVoters: params.introVoters,
   });
   const stored = await repo.createSession(ctx.supabase, {
     state,

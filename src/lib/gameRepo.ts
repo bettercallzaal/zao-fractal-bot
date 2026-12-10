@@ -71,6 +71,25 @@ export async function createSession(
   );
   if (roster.error) throw new Error(`createSession (roster): ${roster.error.message}`);
 
+  // Intro-only voters (ORD-1895) are stored as roster rows tagged
+  // sources=['intro'] so no migration is needed. participant_count above stays
+  // the candidate count. loadSessionByThread splits them back out.
+  if ((state.introVoters ?? []).length > 0) {
+    const intro = await sb.from('discord_roster').insert(
+      (state.introVoters ?? []).map((p) => ({
+        session_id: sessionId,
+        discord_id: p.discordId,
+        display_name: p.displayName,
+        wallet_address: p.wallet,
+        sources: ['intro'],
+        confidence: 'manual',
+        is_async: false,
+        captured_at: new Date().toISOString(),
+      })),
+    );
+    if (intro.error) throw new Error(`createSession (intro roster): ${intro.error.message}`);
+  }
+
   return { sessionId, state };
 }
 
@@ -98,7 +117,7 @@ export async function loadSessionByThread(
 
   const roster = await sb
     .from('discord_roster')
-    .select('discord_id, display_name, wallet_address, is_async')
+    .select('discord_id, display_name, wallet_address, is_async, sources')
     .eq('session_id', row.id);
   if (roster.error) throw new Error(`loadSessionByThread (roster): ${roster.error.message}`);
 
@@ -143,7 +162,7 @@ export async function loadSessionByThread(
       ? Math.min(...winners.map((w) => w.level)) - 1
       : 6;
 
-  const rosterRows = (roster.data ?? []) as {
+  const allRosterRows = (roster.data ?? []) as {
     discord_id: string;
     display_name: string;
     wallet_address: string | null;
@@ -154,7 +173,17 @@ export async function loadSessionByThread(
     // which is the safe default, but the type should admit the case the
     // comment describes. The test asserts the column is actually requested.
     is_async: boolean | null | undefined;
+    sources?: string[] | null;
   }[];
+  const isIntroRow = (r: { sources?: string[] | null }) => (r.sources ?? []).includes('intro');
+  const rosterRows = allRosterRows.filter((r) => !isIntroRow(r));
+  const introVoters = allRosterRows
+    .filter((r) => isIntroRow(r) && !!r.discord_id)
+    .map((r) => ({
+      discordId: r.discord_id,
+      displayName: r.display_name,
+      wallet: r.wallet_address,
+    }));
 
   // This literal build bypasses startSession, so none of ITS guards run -
   // and finalRanking pays RESPECT_POINTS[6] ?? 0 for a seventh candidate:
@@ -210,6 +239,7 @@ export async function loadSessionByThread(
       currentLevel,
       participants,
       asyncEntrantIds,
+      ...(introVoters.length > 0 ? { introVoters } : {}),
       winners,
       votes,
     },

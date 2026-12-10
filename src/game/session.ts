@@ -56,6 +56,11 @@ export interface GameState {
    * this way round, rather than holding two lists, because section 9 requires
    * the existing 16 tests to pass unmodified. */
   asyncEntrantIds: string[];
+  /** Intro-only people (ORD-1895): in the room, they vote on the ranking but
+   * are never candidates, never in `participants`, never ranked, and never in
+   * a submission or award. Optional so older persisted/literal states stay
+   * valid; read it through introVoters(). */
+  introVoters?: Participant[];
   winners: LevelWinner[];
   /** voterDiscordId -> candidateDiscordId, current round only. */
   votes: Record<string, string>;
@@ -93,8 +98,20 @@ export function startSession(input: {
   groupNumber: string;
   participants: Participant[];
   asyncEntrantIds?: string[];
+  introVoters?: Participant[];
 }): GameState {
   const asyncEntrantIds = input.asyncEntrantIds ?? [];
+  const introVoters = input.introVoters ?? [];
+  {
+    const candidateIds = new Set(input.participants.map((p) => p.discordId));
+    const seen = new Set<string>();
+    for (const i of introVoters) {
+      if (candidateIds.has(i.discordId) || seen.has(i.discordId)) {
+        throw new RangeError(`introVoters: ${i.discordId} is already a participant or duplicated`);
+      }
+      seen.add(i.discordId);
+    }
+  }
 
   if (input.participants.length < MIN_GROUP_MEMBERS) {
     throw new RangeError(
@@ -126,7 +143,8 @@ export function startSession(input: {
   // rather than by subtracting lengths, so a duplicated id in
   // asyncEntrantIds cannot make this guard disagree with voters().
   const asyncIdSet = new Set(asyncEntrantIds);
-  const voterCount = input.participants.filter((p) => !asyncIdSet.has(p.discordId)).length;
+  const voterCount =
+    input.participants.filter((p) => !asyncIdSet.has(p.discordId)).length + introVoters.length;
   if (asyncEntrantIds.length > 0 && voterCount < MIN_VOTERS) {
     throw new RangeError(
       `A fractal with async entrants needs at least ${MIN_VOTERS} voters, got ${voterCount}`,
@@ -141,6 +159,7 @@ export function startSession(input: {
     currentLevel: STARTING_LEVEL,
     participants: input.participants,
     asyncEntrantIds,
+    ...(introVoters.length > 0 ? { introVoters } : {}),
     winners: [],
     votes: {},
   };
@@ -150,7 +169,15 @@ export function startSession(input: {
  * a round waits for. */
 export function voters(state: GameState): Participant[] {
   const isAsync = new Set(state.asyncEntrantIds);
-  return state.participants.filter((p) => !isAsync.has(p.discordId));
+  return [
+    ...state.participants.filter((p) => !isAsync.has(p.discordId)),
+    ...introVoters(state),
+  ];
+}
+
+/** Intro-only people. Vote, never ranked. */
+export function introVoters(state: GameState): Participant[] {
+  return state.introVoters ?? [];
 }
 
 /** Ranked without attending. Votable-for, never voted-with. */

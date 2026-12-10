@@ -97,6 +97,7 @@ export interface FakeParentOptions {
 export interface FakeChatInputOptions {
   meetingNumber: number;
   group?: string | null;
+  intro?: string | null;
   channel?: AnyThreadChannel | FakeNonThreadChannel | null;
   guildId?: string | null;
   userId?: string;
@@ -218,6 +219,7 @@ export function fakeDiscord() {
           return opts.meetingNumber;
         },
         getString: (name: string) => {
+          if (name === 'intro') return opts.intro ?? null;
           if (name !== 'group') {
             throw new Error(`fakeDiscord: makeChatInputInteraction has no value for getString("${name}")`);
           }

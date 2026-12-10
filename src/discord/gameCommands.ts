@@ -19,6 +19,7 @@ import { activeCandidates, voters, type GameState, type Participant } from '../g
 import { formatSplitSummary, needsSplit, planSplitGroups, type GroupOutcome } from '../game/split.js';
 import { castFractalVote, startFractal } from '../commands/respectGame.js';
 import { loadSessionByThread } from '../lib/gameRepo.js';
+import { parseIntroIds, partitionRoom } from '../game/introTimer.js';
 import { buildVotingRows, parseVoteButtonId } from './votingView.js';
 
 /** In-flight state per thread. The database is the record; this is a cache in
@@ -43,6 +44,14 @@ export const startCommand = new SlashCommandBuilder()
     o
       .setName('group')
       .setDescription('Group number, e.g. 1. Ignored and reassigned if the thread splits.')
+      .setRequired(false),
+  )
+  .addStringOption((o) =>
+    o
+      .setName('intro')
+      .setDescription(
+        'Intro-only people (mention them). They vote on the ranking but are not ranked or submitted.',
+      )
       .setRequired(false),
   );
 
@@ -69,6 +78,7 @@ async function handleStart(
   await interaction.deferReply();
   const meetingNumber = interaction.options.getInteger('meeting', true);
   const groupOption = interaction.options.getString('group');
+  const introIds = parseIntroIds(interaction.options.getString('intro'));
 
   const channel = interaction.channel;
   if (!channel || !channel.isThread()) {
@@ -80,13 +90,25 @@ async function handleStart(
   // is Phase 4 - see the spec's delivery order. Group splitting (7+ people)
   // is handled below by handleStartSplit.
   const members = await channel.members.fetch();
-  const participants: Participant[] = members
+  const room: Participant[] = members
     .filter((m) => !m.user?.bot)
     .map((m) => ({
       discordId: m.id,
       displayName: m.user?.displayName ?? m.id,
       wallet: null,
     }));
+  // Intro-only people vote but are never candidates: the ranking, the 6-person
+  // ladder and every submission see presenters only (ORD-1895).
+  const { presenters: participants, intros: introVoters } = partitionRoom(room, introIds);
+
+  if (needsSplit(participants.length) && introVoters.length > 0) {
+    await interaction.editReply(
+      `${participants.length} presenters need to split into several groups, and intro-only ` +
+        'voters are not supported across a split yet. Nothing was started. Run /start without ' +
+        'the intro option, or keep presenters at 6 or fewer.',
+    );
+    return;
+  }
 
   if (needsSplit(participants.length)) {
     await handleStartSplit(interaction, channel, meetingNumber, participants, supabase);
@@ -107,6 +129,7 @@ async function handleStart(
         meetingNumber,
         groupNumber,
         participants,
+        introVoters,
       },
       { supabase },
     );
@@ -114,6 +137,9 @@ async function handleStart(
 
     await interaction.editReply(
       `Fractal ${meetingNumber}, group ${groupNumber}. ${participants.length} members, ` +
+        (introVoters.length > 0
+          ? `${introVoters.length} intro-only (vote, not ranked), `
+          : '') +
         `${started.votesNeeded} votes to take a level.`,
     );
     await channel.send({
