@@ -9,3 +9,6 @@ dist/
 
 # Serena per-machine tool state (rule stranded on an unmerged branch until now)
 .serena/
+
+# half_first test-run vote logs (ORD-1975)
+state/

@@ -18,6 +18,7 @@ import {
   votesNeeded as computeVotesNeeded,
 } from '../game/session.js';
 import * as repo from '../lib/gameRepo.js';
+import { writeVoteLog } from '../lib/voteLog.js';
 
 export interface GameActionContext {
   supabase: SupabaseClient;
@@ -78,6 +79,14 @@ export async function castFractalVote(
   });
 
   if (outcome.roundWinnerId) {
+    if (outcome.roundVoteLog) {
+      await writeVoteLog({
+        sessionId: params.sessionId,
+        level: levelBefore,
+        winnerDiscordId: outcome.roundWinnerId,
+        entries: outcome.roundVoteLog,
+      });
+    }
     await repo.resolveRound(ctx.supabase, {
       sessionId: params.sessionId,
       level: levelBefore,

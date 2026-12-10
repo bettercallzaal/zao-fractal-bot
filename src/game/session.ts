@@ -10,13 +10,15 @@
 // somebody changes their mind, which is the intent rather than a deadlock.
 
 import {
+  getVoteRule,
   MAX_GROUP_MEMBERS,
   MIN_GROUP_MEMBERS,
   MIN_VOTERS,
   RESPECT_POINTS,
   STARTING_LEVEL,
+  type VoteRule,
 } from '@fractalbot/shared';
-import { findRoundWinner, majorityThreshold } from '../lib/voteThreshold.js';
+import { findRoundWinner, thresholdFor } from '../lib/voteThreshold.js';
 
 export interface Participant {
   discordId: string;
@@ -27,6 +29,16 @@ export interface Participant {
 export interface LevelWinner {
   level: number;
   discordId: string;
+}
+
+/** One cast vote in arrival order. Recorded only under half_first. */
+export interface VoteLogEntry {
+  /** 1-based position within the round. */
+  index: number;
+  voterDiscordId: string;
+  candidateDiscordId: string;
+  /** ISO time the vote was cast. */
+  at: string;
 }
 
 export type SessionStatus = 'active' | 'completed' | 'paused';
@@ -52,6 +64,9 @@ export interface GameState {
   winners: LevelWinner[];
   /** voterDiscordId -> candidateDiscordId, current round only. */
   votes: Record<string, string>;
+  /** half_first only: ordered votes of the current round. In memory, cleared
+   * when the rank locks; the locked round's log is on the VoteOutcome. */
+  voteLog?: VoteLogEntry[];
 }
 
 export interface VoteOutcome {
@@ -64,6 +79,8 @@ export interface VoteOutcome {
    * has voted and not agreed - the round stays open on purpose. */
   awaitingVoters: string[];
   sessionComplete: boolean;
+  /** half_first only: the full ordered vote log of the round that just locked. */
+  roundVoteLog?: VoteLogEntry[];
 }
 
 export interface RankedMember {
@@ -180,8 +197,8 @@ export function activeCandidates(state: GameState): Participant[] {
  * threshold using people who cannot cast a vote, and every round they touched
  * would deadlock. That is the failure already recorded as the passing test
  * "known limitation: a silent member blocks the round". */
-export function votesNeeded(state: GameState): number {
-  return majorityThreshold(voters(state).length);
+export function votesNeeded(state: GameState, rule: VoteRule = getVoteRule()): number {
+  return thresholdFor(rule, voters(state).length);
 }
 
 export function awaitingVoters(state: GameState): string[] {
@@ -190,7 +207,13 @@ export function awaitingVoters(state: GameState): string[] {
     .map((p) => p.discordId);
 }
 
-export function castVote(state: GameState, voterId: string, candidateId: string): VoteOutcome {
+export function castVote(
+  state: GameState,
+  voterId: string,
+  candidateId: string,
+  opts: { rule?: VoteRule; now?: () => Date } = {},
+): VoteOutcome {
+  const rule = opts.rule ?? getVoteRule();
   const unchanged = (reason: VoteOutcome['reason']): VoteOutcome => ({
     state,
     accepted: false,
@@ -210,6 +233,10 @@ export function castVote(state: GameState, voterId: string, candidateId: string)
   const previousCandidateId = state.votes[voterId] ?? null;
   const votes = { ...state.votes, [voterId]: candidateId };
   const voted: GameState = { ...state, votes };
+
+  if (rule === 'half_first') {
+    return castHalfFirst(state, voted, voterId, candidateId, previousCandidateId, opts.now);
+  }
 
   const stillOut = awaitingVoters(voted);
   if (stillOut.length > 0) {
@@ -267,6 +294,65 @@ export function castVote(state: GameState, voterId: string, candidateId: string)
     roundWinnerId: winnerId,
     awaitingVoters: [],
     sessionComplete: complete,
+  };
+}
+
+/** half_first (ORD-1975): evaluate after EVERY vote, in arrival order. The
+ * vote that lifts a candidate to ceil(n/2) locks the rank right then; a later
+ * candidate who also reaches half never gets it because the round is already
+ * over and the next round starts with an empty tally. Only the candidate who
+ * just received this vote can newly reach the threshold (a changed vote only
+ * lowers the previous candidate), so that is the one checked. */
+function castHalfFirst(
+  state: GameState,
+  voted: GameState,
+  voterId: string,
+  candidateId: string,
+  previousCandidateId: string | null,
+  now: () => Date = () => new Date(),
+): VoteOutcome {
+  const log: VoteLogEntry[] = [
+    ...(state.voteLog ?? []),
+    {
+      index: (state.voteLog?.length ?? 0) + 1,
+      voterDiscordId: voterId,
+      candidateDiscordId: candidateId,
+      at: now().toISOString(),
+    },
+  ];
+  const voterList = voters(voted);
+  let count = 0;
+  for (const v of voterList) if (voted.votes[v.discordId] === candidateId) count += 1;
+
+  if (count < thresholdFor('half_first', voterList.length)) {
+    return {
+      state: { ...voted, voteLog: log },
+      accepted: true,
+      previousCandidateId,
+      roundWinnerId: null,
+      awaitingVoters: awaitingVoters(voted),
+      sessionComplete: false,
+    };
+  }
+
+  const winners = [...state.winners, { level: state.currentLevel, discordId: candidateId }];
+  const nextLevel = state.currentLevel - 1;
+  const complete = state.participants.length - winners.length <= 1 || nextLevel < 1;
+  return {
+    state: {
+      ...state,
+      votes: {},
+      voteLog: [],
+      winners,
+      currentLevel: nextLevel,
+      status: complete ? 'completed' : state.status,
+    },
+    accepted: true,
+    previousCandidateId,
+    roundWinnerId: candidateId,
+    awaitingVoters: [],
+    sessionComplete: complete,
+    roundVoteLog: log,
   };
 }
 
