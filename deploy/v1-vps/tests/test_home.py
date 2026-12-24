@@ -306,13 +306,25 @@ class BackupTests(Home):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.snapshot(), before)
 
+    def without_audio(self):
+        """The archived main.py loads the Opus library on import, which the
+        temporary HOME does not have. These tests are about the commands."""
+        script = read(f"{self.deploy}/check_load.py")
+        line = "    import main\n"
+        self.assertIn(line, script)
+        write(f"{self.deploy}/check_load.py", script.replace(
+            line, "    import discord\n\n"
+            "    discord.opus.load_opus = lambda name: None\n" + line))
+
     def test_the_archived_code_is_refused(self):
+        self.without_audio()
         done = self.setup_sh(backup=v1_dir())
         self.assertRefused(done, "command 'about' is registered twice")
         self.assertFalse(os.path.exists(self.unit_path()))
 
     def test_red_control_without_the_load_check_bad_code_gets_in(self):
         """Proves the refusal above comes from the load check."""
+        self.without_audio()
         script = read(f"{self.deploy}/check_load.py")
         line = "        asyncio.run(load(code_dir))\n"
         self.assertIn(line, script)
