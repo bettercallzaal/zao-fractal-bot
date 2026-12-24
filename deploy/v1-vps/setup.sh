@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare a home for the v1 ZAO Fractal bot, using the code in your backup.
 # It never starts or enables it. No root needed. Safe to run again. It never
-# writes into the data folder or into the backup.
+# overwrites live data and never writes into the backup.
 #
 # usage: setup.sh BACKUP_FOLDER
 set -euo pipefail
@@ -70,9 +70,17 @@ command -v ffmpeg >/dev/null ||
 # then put it in place. A refusal leaves any earlier code as it was.
 "$VENV/bin/python" "$SRC/stage_code.py" copy "$BACKUP" "$HOME_DIR"
 "$VENV/bin/python" "$SRC/stage_code.py" requirements "$HOME_DIR/code.new" "$SRC/requirements.lock"
-LD_LIBRARY_PATH=$HOME_DIR/lib "$VENV/bin/python" "$SRC/check_load.py" "$HOME_DIR/code.new" ||
+# Try loading it from a throwaway copy that has no key file, with an empty
+# environment and a temporary HOME.
+CHECK=$(mktemp -d "${TMPDIR:-/tmp}/zao-check.XXXXXX")
+trap 'rm -rf "$CHECK"' EXIT
+mkdir "$CHECK/home"
+cp -R "$HOME_DIR/code.new" "$CHECK/code"
+env -i HOME="$CHECK/home" PATH=/usr/bin:/bin LD_LIBRARY_PATH="$HOME_DIR/lib" \
+  "$VENV/bin/python" -I "$SRC/check_load.py" "$CHECK/code" "$HOME_DIR/bot.env" ||
   refuse "do not stop the old bot. Ask for help with the message above."
 "$VENV/bin/python" "$SRC/stage_code.py" swap "$HOME_DIR"
+"$VENV/bin/python" "$SRC/stage_code.py" data "$BACKUP" "$HOME_DIR"
 
 cp "$SRC/guard.py" "$SRC/launch.py" "$HOME_DIR/"
 
@@ -81,8 +89,8 @@ cp "$SRC/guard.py" "$SRC/launch.py" "$HOME_DIR/"
 
 mkdir -p "$UNIT_DIR"
 cp "$SRC/$UNIT" "$UNIT_DIR/$UNIT"
-systemctl --user daemon-reload 2>/dev/null ||
-  echo "zao-fractal-v1: note: run 'systemctl --user daemon-reload' from a normal login."
+systemctl --user daemon-reload ||
+  refuse "systemd did not reload, so the bot cannot be started yet. Log in to the server directly as this user and run setup again."
 
 cat <<DONE
 

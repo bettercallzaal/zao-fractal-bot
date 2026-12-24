@@ -1,10 +1,12 @@
 """Prove the bot's code can load before anyone stops the old bot.
 
-usage: check_load.py CODE_DIR
+usage: check_load.py CODE_DIR SETTINGS_FILE
 
-Loads every extension with a fake token and a fake database, with Python's
-network calls blocked and the environment emptied. It never reads bot.env. The
-code's own output is thrown away, so only the verdict is shown.
+setup.sh runs it on a throwaway copy of the code with no key file, an empty
+environment and a temporary HOME.
+
+Loads every extension with a fake token and a fake database. The code's own
+output is thrown away, so only the verdict is shown.
 """
 
 import asyncio
@@ -56,12 +58,26 @@ def explain(error):
     return f"{type(error).__name__}: {lines[0][:200] if lines else ''}"
 
 
-def main(code_dir):
+# This is not a sandbox: it does not block network use or file reads by other
+# programs the code starts, or by compiled extensions that bypass Python.
+def guard_settings(path):
+    secret = os.path.realpath(path)
+
+    def refuse_open(event, args):
+        if event == "open" and isinstance(args[0], (str, bytes)):
+            if os.path.realpath(os.fsdecode(args[0])) == secret:
+                raise PermissionError("the settings file is closed during the load check")
+
+    sys.addaudithook(refuse_open)
+
+
+def main(code_dir, settings):
     keep = {k: os.environ[k] for k in ("PATH", "HOME", "LD_LIBRARY_PATH") if k in os.environ}
     os.environ.clear()
     os.environ.update(keep, DISCORD_TOKEN="not-a-real-token")
     socket.socket.connect = socket.socket.connect_ex = blocked
     socket.getaddrinfo = socket.create_connection = blocked
+    guard_settings(settings)
 
     verdict = os.fdopen(os.dup(2), "w")
     quiet = os.open(os.devnull, os.O_WRONLY)
@@ -88,4 +104,4 @@ def main(code_dir):
 
 
 if __name__ == "__main__":
-    main(os.path.abspath(sys.argv[1]))
+    main(os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]))

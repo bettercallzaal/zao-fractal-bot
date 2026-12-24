@@ -33,6 +33,7 @@ jobs:
             https://github.com/bettercallzaal/fractalbotapril2026.git \
             2b6ef75de61a7aadcc38a0aa234ccdf9b46c4997
           git -C "$RUNNER_TEMP/archived" checkout --quiet --detach FETCH_HEAD
+          chmod 700 "$RUNNER_TEMP/archived"
           if bash deploy/v1-vps/setup.sh "$RUNNER_TEMP/archived" >out.log 2>&1; then
             cat out.log; echo "setup.sh did not refuse"; exit 1
           fi

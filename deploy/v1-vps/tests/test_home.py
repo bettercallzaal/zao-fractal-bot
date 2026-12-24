@@ -30,6 +30,8 @@ SETTINGS = (
     "WEB_WEBHOOK_URL=http://127.0.0.1:9/\n"
 )
 
+BACKUP_DATA = '{"made-up": 1}'
+
 # A made-up bot that loads: the same shape as v1, none of its source.
 BACKUP_FILES = {
     "main.py": (
@@ -110,7 +112,16 @@ class Home(unittest.TestCase):
         for name, text in BACKUP_FILES.items():
             write(os.path.join(self.backup, folder, name), text)
         for name in DATA_FILES:
-            write(os.path.join(self.backup, folder, "data", name), '{"spare": 1}')
+            write(os.path.join(self.backup, folder, "data", name), BACKUP_DATA)
+        os.chmod(self.backup, 0o700)
+
+    def archived_backup(self):
+        """A private copy of the archived code, standing in for a backup."""
+        path = os.path.join(self.root, "archived")
+        if not os.path.exists(path):
+            shutil.copytree(v1_dir(), path, ignore=shutil.ignore_patterns(".git"))
+        os.chmod(path, 0o700)
+        return path
 
     def stand_ins(self):
         real = sys.executable
@@ -137,6 +148,7 @@ exec "{real}" "$@"
 ''')
         self.tool("systemctl", f'''#!/bin/sh
 echo "systemctl $*" >> "{self.calls}"
+case "$*" in *daemon-reload*) [ -z "${{NO_RELOAD:-}}" ]; exit $? ;; esac
 case "$*" in *is-active*) [ -n "${{BOT_ACTIVE:-}}" ]; exit $? ;; esac
 ''')
         self.tool("apt-get", '#!/bin/sh\n[ -z "${NO_APT:-}" ] && touch libopus0_1_amd64.deb\n')
@@ -156,7 +168,7 @@ case "$*" in *is-active*) [ -n "${{BOT_ACTIVE:-}}" ]; exit $? ;; esac
 
     def add_data(self):
         for name in DATA_FILES:
-            write(f"{self.v1home}/data/{name}", '{"live": "%s"}' % name)
+            write(f"{self.v1home}/data/{name}", BACKUP_DATA)
 
     def snapshot(self):
         data = f"{self.v1home}/data"
@@ -176,8 +188,9 @@ class SetupTests(Home):
         self.assertRefused(self.setup_sh(), "settings file is missing")
         self.assertFalse(os.path.exists(self.unit_path()))
 
-    def test_refuses_without_live_data_and_never_uses_the_repo_copy(self):
+    def test_refuses_when_neither_home_nor_backup_has_the_data(self):
         self.add_settings()
+        os.remove(f"{self.backup}/data/wallets.json")
         self.assertRefused(self.setup_sh(), "live data is missing")
         self.assertEqual(os.listdir(f"{self.v1home}/data"), [])
 
@@ -205,6 +218,18 @@ class SetupTests(Home):
         self.assertEqual(len(installs), 1, "packages installed twice")
         for word in (" start", " enable", " restart"):
             self.assertNotIn(word, calls)
+
+    def test_never_says_ready_when_systemd_does_not_reload(self):
+        self.add_settings()
+        self.add_data()
+        done = self.setup_sh(NO_RELOAD="1")
+        self.assertRefused(done, "systemd did not reload")
+        self.assertNotIn("Ready", done.stdout)
+
+    def test_refuses_a_backup_others_can_open(self):
+        os.chmod(self.backup, 0o755)
+        self.assertRefused(self.setup_sh(), "chmod 700")
+        self.assertFalse(os.path.exists(f"{self.v1home}/code"))
 
     def test_refuses_while_the_bot_is_running(self):
         self.assertRefused(self.setup_sh(BOT_ACTIVE="1"), "the bot is running")
@@ -289,6 +314,19 @@ class BackupTests(Home):
         self.assertEqual(len(installs), 1)
         self.assertIn("--require-hashes", installs[0])
 
+    def test_load_check_cannot_read_the_settings_file(self):
+        for attempt in (f"open({self.v1home + '/bot.env'!r}).read()\n",
+                        "open('../bot.env').read()\n",
+                        "open('.env').read()\n"):
+            write(f"{self.backup}/main.py", attempt + BACKUP_FILES["main.py"])
+            done = self.setup_sh()
+            self.assertRefused(done, "cannot start")
+        write(f"{self.backup}/main.py",
+              f"import os\nassert os.environ['HOME'] != {self.home!r}\n"
+              "assert not os.path.exists('.env')\n" + BACKUP_FILES["main.py"])
+        done = self.setup_sh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_load_check_gets_no_real_key_and_no_network(self):
         write(f"{self.backup}/main.py",
               "import os, socket\n"
@@ -318,7 +356,7 @@ class BackupTests(Home):
 
     def test_the_archived_code_is_refused(self):
         self.without_audio()
-        done = self.setup_sh(backup=v1_dir())
+        done = self.setup_sh(backup=self.archived_backup())
         self.assertRefused(done, "command 'about' is registered twice")
         self.assertFalse(os.path.exists(self.unit_path()))
 
@@ -329,8 +367,66 @@ class BackupTests(Home):
         line = "        asyncio.run(load(code_dir))\n"
         self.assertIn(line, script)
         write(f"{self.deploy}/check_load.py", script.replace(line, "        pass\n"))
-        done = self.setup_sh(backup=v1_dir())
+        shutil.rmtree(f"{self.v1home}/data")
+        done = self.setup_sh(backup=self.archived_backup())
+        # The bad code is now in place; only the later data check stops setup.
+        self.assertNotIn("cannot start", done.stderr)
+        self.assertTrue(os.path.exists(f"{self.v1home}/code/cogs/hats.py"))
+
+
+class DataCopyTests(Home):
+    """The home starts with no data: setup takes it from the backup, once."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_settings()
+
+    def other_backup(self):
+        path = os.path.join(self.root, "other")
+        shutil.copytree(self.backup, path)
+        for name in DATA_FILES:
+            write(f"{path}/data/{name}", '{"other": 1}')
+        return path
+
+    def test_first_copy(self):
+        done = self.setup_sh()
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.snapshot(), {n: BACKUP_DATA for n in DATA_FILES})
+
+    def test_first_copy_from_one_level_inside(self):
+        shutil.rmtree(self.backup)
+        self.make_backup("server-files")
+        self.assertEqual(self.setup_sh().returncode, 0)
+        self.assertEqual(sorted(self.snapshot()), sorted(DATA_FILES))
+
+    def test_a_practice_run_without_settings_leaves_no_data(self):
+        os.remove(f"{self.v1home}/bot.env")
+        self.assertRefused(self.setup_sh(), "settings file is missing")
+        self.assertEqual(os.listdir(f"{self.v1home}/data"), [])
+
+    def test_second_run_never_overwrites(self):
+        self.assertEqual(self.setup_sh().returncode, 0)
+        write(f"{self.v1home}/data/wallets.json", '{"server": 1}')
+        write(f"{self.v1home}/logs/bot.log", "has run\n")
+        done = self.setup_sh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("kept the server's own data", done.stdout)
+        self.assertEqual(self.snapshot()["wallets.json"], '{"server": 1}')
+
+    def test_a_different_backup_before_the_first_start_is_refused(self):
+        self.assertEqual(self.setup_sh().returncode, 0)
+        before = self.snapshot()
+        done = self.setup_sh(backup=self.other_backup())
+        self.assertRefused(done, "already holds different data")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_red_control_without_the_copy_there_is_no_data(self):
+        """Proves the data above comes from the copy step."""
+        script = read(f"{self.deploy}/setup.sh")
+        line = '''"$VENV/bin/python" "$SRC/stage_code.py" data "$BACKUP" "$HOME_DIR"\n'''
+        self.assertIn(line, script)
+        write(f"{self.deploy}/setup.sh", script.replace(line, ""))
+        self.assertRefused(self.setup_sh(), "live data is missing")
 
 
 class GuardTests(Home):

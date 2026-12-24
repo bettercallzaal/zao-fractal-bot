@@ -3,14 +3,20 @@
 usage: stage_code.py copy BACKUP HOME_DIR     make HOME_DIR/code.new
        stage_code.py requirements CODE LOCK   compare requirements.txt
        stage_code.py swap HOME_DIR            code.new becomes code
+       stage_code.py data BACKUP HOME_DIR     first copy of the live data
 
 The backup is only read. Nothing from a key file is read or printed.
 """
 
+import filecmp
 import os
 import re
 import shutil
 import sys
+
+sys.dont_write_bytecode = True  # leave no cache files in the cloned repo
+
+from guard import DATA_FILES  # noqa: E402
 
 # Left out at any depth: hidden entries (.env, .git, .local), installed
 # packages, old backups, logs and anything that looks like a key file.
@@ -54,6 +60,8 @@ def copy(backup, home):
     if os.path.commonpath([backup, home]) in (backup, home):
         refuse(f"keep the backup outside {home}, and give its own folder.")
     root = find_root(backup)
+    if os.stat(backup).st_mode & 0o077:
+        refuse(f"others can open {backup}, which holds keys. Run: chmod 700 {backup}")
 
     def skip(folder, names):
         left_out = []
@@ -81,6 +89,38 @@ def copy(backup, home):
             for entry in os.scandir(source):
                 if entry.is_file(follow_symlinks=False) and entry.name.endswith(".json"):
                     shutil.copyfile(entry.path, os.path.join(scratch, entry.name))
+
+
+def data(backup, home):
+    """Copy the six data files in when the home has none. Never overwrite."""
+    # No settings file means a practice run with a spare backup: its data must
+    # not be left behind to be mistaken for the real thing.
+    if not os.path.isfile(os.path.join(home, "bot.env")):
+        return
+    source = os.path.join(find_root(os.path.realpath(backup)), "data")
+    wanted = [os.path.join(source, name) for name in DATA_FILES]
+    if not all(os.path.isfile(p) and not os.path.islink(p) for p in wanted):
+        return  # the guard names what is missing
+    target = os.path.join(home, "data")
+    have = [n for n in DATA_FILES if os.path.exists(os.path.join(target, n))]
+    if not have:
+        for name in DATA_FILES:
+            with open(os.path.join(source, name), "rb") as read_from, \
+                    open(os.path.join(target, name), "xb") as write_to:
+                shutil.copyfileobj(read_from, write_to)
+        print("zao-fractal-v1: copied the six data files from the backup.")
+        return
+    differ = [n for n in have if not filecmp.cmp(
+        os.path.join(source, n), os.path.join(target, n), shallow=False)]
+    if not differ:
+        return
+    if os.path.exists(os.path.join(home, "logs", "bot.log")):
+        print("zao-fractal-v1: note: kept the server's own data. It differs from "
+              "this backup.")
+        return
+    refuse(f"{target} already holds different data ({', '.join(differ)}) and the "
+           "bot has not run here yet. Nothing was overwritten. To use this "
+           f"backup's data: mv {target} {target}.old then run setup again.")
 
 
 def requirements(code, lock):
@@ -148,8 +188,8 @@ def swap(home):
 
 if __name__ == "__main__":
     commands = {"copy": (copy, 2), "requirements": (requirements, 2),
-                "swap": (swap, 1)}
+                "swap": (swap, 1), "data": (data, 2)}
     action, count = commands.get(sys.argv[1] if len(sys.argv) > 1 else "", (None, -1))
     if len(sys.argv) != count + 2:
-        refuse("usage: stage_code.py copy|requirements|swap ...")
+        refuse("usage: stage_code.py copy|requirements|swap|data ...")
     action(*sys.argv[2:])
