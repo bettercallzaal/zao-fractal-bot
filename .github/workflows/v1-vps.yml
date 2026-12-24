@@ -1,0 +1,52 @@
+name: v1-vps
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/v1-vps/**', '.github/workflows/v1-vps.yml']
+  pull_request:
+    branches: [main]
+    paths: ['deploy/v1-vps/**', '.github/workflows/v1-vps.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: v1 server home on Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck deploy/v1-vps/setup.sh
+
+      # The real script on the system Python: venv without ensurepip,
+      # checksum-verified pip, hashed packages, Opus. The archived v1 stands in
+      # for a backup here and must be refused at the load check.
+      - name: setup.sh refuses the archived code
+        run: |
+          export PATH=/usr/bin:/bin
+          git init --quiet "$RUNNER_TEMP/archived"
+          git -C "$RUNNER_TEMP/archived" fetch --quiet --depth 1 \
+            https://github.com/bettercallzaal/fractalbotapril2026.git \
+            2b6ef75de61a7aadcc38a0aa234ccdf9b46c4997
+          git -C "$RUNNER_TEMP/archived" checkout --quiet --detach FETCH_HEAD
+          chmod 700 "$RUNNER_TEMP/archived"
+          if bash deploy/v1-vps/setup.sh "$RUNNER_TEMP/archived" >out.log 2>&1; then
+            cat out.log; echo "setup.sh did not refuse"; exit 1
+          fi
+          cat out.log
+          grep -q "command 'about' is registered twice" out.log
+
+      - name: tests, with the environment setup.sh built
+        run: |
+          export V1_DIR="$RUNNER_TEMP/archived"
+          "$HOME/zao-fractal-v1/venv/bin/python" -m unittest discover -s deploy/v1-vps/tests -v
+
+      - name: service file is valid
+        run: |
+          mkdir -p "$HOME/zao-fractal-v1/code"
+          cp deploy/v1-vps/launch.py deploy/v1-vps/guard.py "$HOME/zao-fractal-v1/"
+          systemd-analyze --user verify deploy/v1-vps/zao-fractal-v1.service
