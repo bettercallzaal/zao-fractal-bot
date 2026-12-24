@@ -1,0 +1,47 @@
+name: v1-vps
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/v1-vps/**', '.github/workflows/v1-vps.yml']
+  pull_request:
+    branches: [main]
+    paths: ['deploy/v1-vps/**', '.github/workflows/v1-vps.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: v1 server home on Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck deploy/v1-vps/setup.sh
+
+      # The real script on the system Python: pinned code, venv without
+      # ensurepip, checksum-verified pip, hashed packages, Opus. It must end at
+      # the load check, because v1 at the pinned commit cannot start. When the
+      # pin moves, this step should expect "settings file is missing" instead.
+      - name: setup.sh stops at the load check
+        run: |
+          export PATH=/usr/bin:/bin
+          if bash deploy/v1-vps/setup.sh >out.log 2>&1; then
+            cat out.log; echo "setup.sh did not refuse"; exit 1
+          fi
+          cat out.log
+          grep -q "the v1 code cannot start: .*'about' already registered" out.log
+
+      - name: tests, with the environment setup.sh built
+        run: |
+          export V1_DIR="$HOME/zao-fractal-v1/code"
+          "$HOME/zao-fractal-v1/venv/bin/python" -m unittest discover -s deploy/v1-vps/tests -v
+
+      - name: service file is valid
+        run: |
+          mkdir -p "$HOME/zao-fractal-v1/code"
+          cp deploy/v1-vps/launch.py deploy/v1-vps/guard.py "$HOME/zao-fractal-v1/"
+          systemd-analyze --user verify deploy/v1-vps/zao-fractal-v1.service

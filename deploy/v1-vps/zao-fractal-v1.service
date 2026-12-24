@@ -1,0 +1,23 @@
+[Unit]
+Description=ZAO Fractal bot (v1)
+# After 5 starts in 10 minutes systemd gives up. To try again:
+#   systemctl --user reset-failed zao-fractal-v1
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/zao-fractal-v1/code
+Environment=PYTHONUNBUFFERED=1
+Environment=LD_LIBRARY_PATH=%h/zao-fractal-v1/lib
+ExecStartPre=%h/zao-fractal-v1/venv/bin/python %h/zao-fractal-v1/guard.py %h/zao-fractal-v1 --start
+ExecStart=%h/zao-fractal-v1/venv/bin/python %h/zao-fractal-v1/launch.py
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+MemoryMax=768M
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
