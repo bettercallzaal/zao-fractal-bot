@@ -2,24 +2,37 @@
 
 usage: check_load.py CODE_DIR
 
-Loads every extension with a fake token and a fake database. It never logs in
-to Discord and never touches the database.
+Loads every extension with a fake token and a fake database, with Python's
+network calls blocked and the environment emptied. It never reads bot.env. The
+code's own output is thrown away, so only the verdict is shown.
 """
 
 import asyncio
 import os
+import signal
+import socket
 import sys
 
 sys.dont_write_bytecode = True
 
 
+def blocked(*args, **kwargs):
+    raise OSError("network is blocked during the load check")
+
+
 async def load(code_dir):
     os.chdir(code_dir)
     sys.path.insert(0, code_dir)
-    os.environ["DISCORD_TOKEN"] = "not-a-real-token"
-    import utils.supabase_client
 
-    utils.supabase_client._client = object()
+    import dotenv
+
+    dotenv.load_dotenv = lambda *args, **kwargs: False
+    try:
+        import utils.supabase_client
+    except ImportError:
+        pass
+    else:
+        utils.supabase_client._client = object()
     import main
 
     async def never_ready():
@@ -29,14 +42,50 @@ async def load(code_dir):
     await main.load_extensions()
 
 
-if __name__ == "__main__":
+def explain(error):
+    from discord import app_commands
+    from discord.ext import commands
+
+    cause = getattr(error, "original", error)
+    where = getattr(error, "name", None)
+    clash = (app_commands.CommandAlreadyRegistered, commands.CommandRegistrationError)
+    if isinstance(cause, clash):
+        part = f" (while loading {where})" if isinstance(error, commands.ExtensionError) else ""
+        return f"command '{cause.name}' is registered twice{part}."
+    lines = str(error).splitlines()
+    return f"{type(error).__name__}: {lines[0][:200] if lines else ''}"
+
+
+def main(code_dir):
+    keep = {k: os.environ[k] for k in ("PATH", "HOME", "LD_LIBRARY_PATH") if k in os.environ}
+    os.environ.clear()
+    os.environ.update(keep, DISCORD_TOKEN="not-a-real-token")
+    socket.socket.connect = socket.socket.connect_ex = blocked
+    socket.getaddrinfo = socket.create_connection = blocked
+
+    verdict = os.fdopen(os.dup(2), "w")
+    quiet = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(quiet, 1)
+    os.dup2(quiet, 2)
+
+    def say(reason):
+        print(f"zao-fractal-v1: REFUSED: the backup's code cannot start: {reason}",
+              file=verdict, flush=True)
+
+    def too_slow(*_):
+        say("it did not finish loading within 60 seconds.")
+        os._exit(1)
+
+    signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(60)
     try:
-        asyncio.run(load(os.path.abspath(sys.argv[1])))
-    except Exception as error:
-        reason = str(error).splitlines()[0] if str(error) else type(error).__name__
-        print(f"zao-fractal-v1: REFUSED: the v1 code cannot start: {reason}",
-              file=sys.stderr)
-        sys.exit(1)
-    # Skip task cleanup: some of v1's loops are still waiting for a login.
-    sys.stdout.flush()
+        asyncio.run(load(code_dir))
+    except BaseException as error:  # also a sys.exit() inside the code
+        say(explain(error))
+        os._exit(1)
+    # Skip task cleanup: some loops are still waiting for a login.
     os._exit(0)
+
+
+if __name__ == "__main__":
+    main(os.path.abspath(sys.argv[1]))

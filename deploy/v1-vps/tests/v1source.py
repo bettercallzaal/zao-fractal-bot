@@ -1,18 +1,16 @@
-"""Find v1 at the pinned commit. Its source and data are never copied here."""
+"""Find the archived v1 at one commit. Its source and data are never copied here."""
 
 import atexit
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 
 DEPLOY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-with open(os.path.join(DEPLOY, "setup.sh"), encoding="utf-8") as _handle:
-    _SETUP = _handle.read()
-REPO = re.search(r"^V1_REPO=(\S+)$", _SETUP, re.M).group(1)
-COMMIT = re.search(r"^V1_COMMIT=([0-9a-f]{40})$", _SETUP, re.M).group(1)
+# The archived v1 is only the test subject. The server runs the backup's code.
+REPO = "https://github.com/bettercallzaal/fractalbotapril2026.git"
+COMMIT = "2b6ef75de61a7aadcc38a0aa234ccdf9b46c4997"
 
 
 def v1_dir():

@@ -118,9 +118,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StartupTests(unittest.TestCase):
-    # v1 bug at the pinned commit: BaseCog defines /about, so the second cog
-    # that inherits it cannot be added. Remove this mark when the pin moves to
-    # code that starts.
+    # v1 bug in the archived code: BaseCog defines /about, so the second cog
+    # that inherits it cannot be added. setup.sh refuses such code.
     @unittest.expectedFailure
     def test_the_whole_bot_loads(self):
         done = subprocess.run(

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Prepare a home for the v1 ZAO Fractal bot. It never starts or enables it.
-# No root needed. Safe to run again. It never writes into the data folder.
+# Prepare a home for the v1 ZAO Fractal bot, using the code in your backup.
+# It never starts or enables it. No root needed. Safe to run again. It never
+# writes into the data folder or into the backup.
+#
+# usage: setup.sh BACKUP_FOLDER
 set -euo pipefail
 umask 077
 
-V1_REPO=https://github.com/bettercallzaal/fractalbotapril2026.git
-V1_COMMIT=2b6ef75de61a7aadcc38a0aa234ccdf9b46c4997
 PIP_URL=https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl
 PIP_SHA256=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
 
@@ -20,7 +21,8 @@ refuse() {
 }
 
 [ "$(id -u)" != 0 ] || refuse "run this as the normal user, not root."
-command -v git >/dev/null || refuse "git is not installed."
+[ $# = 1 ] || refuse "give the unpacked backup folder: bash setup.sh ~/panel-backup"
+BACKUP=$1
 command -v python3 >/dev/null || refuse "python3 is not installed."
 python3 -c 'import sys, venv; sys.exit(sys.version_info[:2] != (3, 12))' ||
   refuse "python3 must be version 3.12 with the venv module."
@@ -28,31 +30,8 @@ if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
   refuse "the bot is running. Stop it first: systemctl --user stop zao-fractal-v1"
 fi
 
-mkdir -p "$HOME_DIR/data" "$HOME_DIR/lib" "$HOME_DIR/logs"
-chmod 700 "$HOME_DIR" "$HOME_DIR/data" "$HOME_DIR/lib" "$HOME_DIR/logs"
-
-# Code at the pinned commit, without the repo's out-of-date data/ folder.
-CODE=$HOME_DIR/code
-# Remove our link first so git can never write through it into live data.
-if [ -L "$CODE/data" ]; then
-  rm "$CODE/data"
-fi
-if [ -e "$CODE/data" ]; then
-  refuse "$CODE/data is a real folder. Move its files to $HOME_DIR/data first."
-fi
-[ -d "$CODE/.git" ] || git init --quiet "$CODE"
-git -C "$CODE" sparse-checkout set --no-cone '/*' '!/data/'
-if ! git -C "$CODE" cat-file -e "$V1_COMMIT^{commit}" 2>/dev/null; then
-  git -C "$CODE" fetch --quiet --depth 1 "$V1_REPO" "$V1_COMMIT" ||
-    refuse "could not download the v1 code from GitHub."
-fi
-git -C "$CODE" checkout --quiet --force --detach "$V1_COMMIT"
-[ ! -e "$CODE/data" ] || refuse "the repo data folder was checked out. Stopping."
-ln -s ../data "$CODE/data"
-if [ -e "$CODE/.env" ] && [ ! -L "$CODE/.env" ]; then
-  refuse "$CODE/.env is a real file. Move it to $HOME_DIR/bot.env first."
-fi
-ln -sfn ../bot.env "$CODE/.env"
+mkdir -p "$HOME_DIR/data" "$HOME_DIR/lib" "$HOME_DIR/logs" "$HOME_DIR/backups"
+chmod 700 "$HOME_DIR" "$HOME_DIR/data" "$HOME_DIR/lib" "$HOME_DIR/logs" "$HOME_DIR/backups"
 
 # Own Python environment. Ubuntu ships venv without ensurepip, so create it
 # without pip and run one checksum-verified pip wheel to install the rest.
@@ -87,12 +66,13 @@ opus_ok || refuse "the Opus library is missing. An admin must run: sudo apt inst
 command -v ffmpeg >/dev/null ||
   echo "zao-fractal-v1: note: ffmpeg is not installed, so the voice chime will not play."
 
-# Code that cannot load must be found now, not after the old bot is stopped.
-LD_LIBRARY_PATH=$HOME_DIR/lib "$VENV/bin/python" "$SRC/check_load.py" "$CODE" >/dev/null 2>"$HOME_DIR/logs/load-check.log" || {
-  grep '^zao-fractal-v1:' "$HOME_DIR/logs/load-check.log" >&2 ||
-    refuse "the v1 code cannot start. See $HOME_DIR/logs/load-check.log"
+# The code that really runs is in the backup. Copy it aside, check it, and only
+# then put it in place. A refusal leaves any earlier code as it was.
+"$VENV/bin/python" "$SRC/stage_code.py" copy "$BACKUP" "$HOME_DIR"
+"$VENV/bin/python" "$SRC/stage_code.py" requirements "$HOME_DIR/code.new" "$SRC/requirements.lock"
+LD_LIBRARY_PATH=$HOME_DIR/lib "$VENV/bin/python" "$SRC/check_load.py" "$HOME_DIR/code.new" ||
   refuse "do not stop the old bot. Ask for help with the message above."
-}
+"$VENV/bin/python" "$SRC/stage_code.py" swap "$HOME_DIR"
 
 cp "$SRC/guard.py" "$SRC/launch.py" "$HOME_DIR/"
 

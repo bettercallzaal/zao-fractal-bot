@@ -6,21 +6,24 @@ Prints one plain line and exits 1 on the first problem. Never prints a value
 from bot.env.
 """
 
+import hashlib
 import json
 import os
-import subprocess
 import sys
 
 from dotenv import dotenv_values
 
-DATA_FILES = (
-    "events.json",
-    "history.json",
-    "intros.json",
-    "names_to_wallets.json",
-    "proposals.json",
-    "wallets.json",
-)
+# Git blob ids of the out-of-date data files in the archived GitHub repo, so
+# that copy is never taken for live data by accident.
+REPO_DATA = {
+    "events.json": "dd3bd15a160f66fd48a88a892dbae580b843c89d",
+    "history.json": "33d190ea6a693b14f9431053e8c739f42202c8d5",
+    "intros.json": "26856febbdbaf0b7efaa20d8e2977cfd34599a82",
+    "names_to_wallets.json": "4478454831f883499ec7d4a0ece2dd11bff343ef",
+    "proposals.json": "a0fc46993c795557ed431d11241e6bc140e80eec",
+    "wallets.json": "56567d852cca99c0cd99003cf8bc7dcd489be830",
+}
+DATA_FILES = tuple(REPO_DATA)
 # Each entry is a set of names the bot accepts for one setting.
 NEEDED_SETTINGS = (
     ("DISCORD_TOKEN",),
@@ -29,15 +32,6 @@ NEEDED_SETTINGS = (
 )
 MARKER = "OLD-BOT-STOPPED"
 ACCEPT_REPO_DATA = "ACCEPT-REPO-DATA"
-
-
-def git(code, *args):
-    done = subprocess.run(
-        ["git", "-C", code, *args], capture_output=True, text=True
-    )
-    if done.returncode:
-        refuse(f"cannot read the code folder {code}. Run setup.sh again.")
-    return done.stdout.strip()
 
 
 def refuse(reason):
@@ -69,6 +63,13 @@ def check_env(home):
         found = [(values.get(n) or "").strip() for n in names]
         if not any(v and not v.startswith("your_") for v in found):
             refuse(f"bot.env has no value for {' or '.join(names)}.")
+    webhook = (values.get("WEB_WEBHOOK_URL") or "").strip()
+    if not webhook or "your-app.vercel.app" in webhook:
+        refuse(
+            "bot.env has no real WEB_WEBHOOK_URL, so votes would be sent to a "
+            "placeholder address. Put your dashboard address, or to send them "
+            "nowhere: WEB_WEBHOOK_URL=http://127.0.0.1:9/"
+        )
 
 
 def check_data(home):
@@ -85,11 +86,11 @@ def check_data(home):
 
     if os.path.isfile(os.path.join(home, ACCEPT_REPO_DATA)):
         return
-    code = os.path.join(home, "code")
     for name in DATA_FILES:
-        in_repo = git(code, "rev-parse", f"HEAD:data/{name}")
-        mine = git(code, "hash-object", "--no-filters", os.path.join(data, name))
-        if in_repo != mine:
+        with open(os.path.join(data, name), "rb") as handle:
+            body = handle.read()
+        blob = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+        if blob != REPO_DATA[name]:
             return
     refuse(
         "every data file is identical to the old copy on GitHub, not a backup "

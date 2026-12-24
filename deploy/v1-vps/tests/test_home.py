@@ -1,7 +1,9 @@
 """The server home: start guard, setup.sh, launcher and service file.
 
-Offline. Uses a temporary HOME, a tiny made-up stand-in for the v1 repo and
-stand-ins for systemctl, apt and the Python environment. Needs python-dotenv.
+Uses a temporary HOME, a tiny made-up backup and stand-ins for systemctl, apt
+and the Python environment. The tests of the archived code need V1_DIR (or one
+fetch from GitHub); everything else is offline. Run with the packages from
+requirements.lock.
 """
 
 import hashlib
@@ -17,13 +19,46 @@ sys.dont_write_bytecode = True
 DEPLOY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 sys.path.insert(0, DEPLOY)
-from guard import DATA_FILES  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from guard import DATA_FILES, REPO_DATA  # noqa: E402
+from v1source import v1_dir  # noqa: E402
 
 SETTINGS = (
     "DISCORD_TOKEN=made-up\n"
     "SUPABASE_URL=https://example.invalid\n"
     "SUPABASE_SERVICE_KEY=made-up-key\n"
+    "WEB_WEBHOOK_URL=http://127.0.0.1:9/\n"
 )
+
+# A made-up bot that loads: the same shape as v1, none of its source.
+BACKUP_FILES = {
+    "main.py": (
+        "import discord\n"
+        "from discord.ext import commands\n"
+        "from dotenv import load_dotenv\n"
+        "load_dotenv()\n"
+        "print('OUTPUT-OF-THE-CODE')\n"
+        "bot = commands.Bot(command_prefix='!', intents=discord.Intents.default())\n"
+        "async def load_extensions():\n"
+        "    await bot.load_extension('cogs.hello')\n"
+    ),
+    "cogs/hello.py": (
+        "from discord import app_commands\n"
+        "from discord.ext import commands\n"
+        "class Hello(commands.Cog):\n"
+        "    @app_commands.command(name='hello', description='d')\n"
+        "    async def hello(self, interaction): pass\n"
+        "async def setup(bot):\n"
+        "    await bot.add_cog(Hello())\n"
+    ),
+    "requirements.txt": "discord.py>=2.0.0\npython-dotenv>=0.19.0  # settings\n",
+    ".env": "DISCORD_TOKEN=SECRET-IN-BACKUP\n",
+    "config/.env": "SECRET-IN-BACKUP\n",
+    "panel.env": "SECRET-IN-BACKUP\n",
+    "web/.env.local": "SECRET-IN-BACKUP\n",
+    "web/page.tsx": "website\n",
+    ".local/lib/thing.py": "installed package\n",
+}
 
 
 def write(path, text, mode=None):
@@ -39,8 +74,18 @@ def read(path):
         return handle.read()
 
 
+def tree(path):
+    """Every file under a folder with its content, to prove nothing changed."""
+    found = {}
+    for folder, _, names in os.walk(path):
+        for name in names:
+            full = os.path.join(folder, name)
+            found[os.path.relpath(full, path)] = read(full)
+    return found
+
+
 class Home(unittest.TestCase):
-    """A temporary HOME with a stand-in v1 repo and a copy of the deploy folder."""
+    """A temporary HOME with a made-up unpacked backup."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -48,44 +93,24 @@ class Home(unittest.TestCase):
         self.root = os.path.realpath(temp.name)
         self.home = os.path.join(self.root, "home")
         self.v1home = os.path.join(self.home, "zao-fractal-v1")
+        self.backup = os.path.join(self.root, "backup")
         self.calls = os.path.join(self.root, "calls")
         self.env = {
             "HOME": self.home,
             "PATH": f"{self.root}/bin:{os.environ['PATH']}",
-            "GIT_CONFIG_NOSYSTEM": "1",
         }
         os.makedirs(self.home)
-
-        source = os.path.join(self.root, "stand-in")
-        os.makedirs(source)
-        write(f"{source}/main.py",
-              "from utils import supabase_client\n"
-              "class bot: pass\n"
-              "async def load_extensions(): pass\n")
-        write(f"{source}/utils/__init__.py", "")
-        write(f"{source}/utils/supabase_client.py", "_client = None\n")
-        for name in DATA_FILES:
-            write(f"{source}/data/{name}", '{"old": "%s"}' % name)
-        git = ["git", "-C", source, "-c", "user.name=t", "-c", "user.email=t@t",
-               "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
-        for args in (["init", "--quiet"], ["add", "."],
-                     ["commit", "--quiet", "-m", "stand-in"]):
-            subprocess.run(git + args, check=True, env=self.env)
-        pin = subprocess.run(git + ["rev-parse", "HEAD"], check=True, env=self.env,
-                             capture_output=True, text=True).stdout.strip()
-        self.source = source
-
+        self.make_backup()
         self.deploy = os.path.join(self.root, "deploy")
         shutil.copytree(DEPLOY, self.deploy,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
-        script = read(f"{self.deploy}/setup.sh")
-        lines = [
-            f"V1_REPO={source}" if line.startswith("V1_REPO=") else
-            f"V1_COMMIT={pin}" if line.startswith("V1_COMMIT=") else line
-            for line in script.split("\n")
-        ]
-        write(f"{self.deploy}/setup.sh", "\n".join(lines))
         self.stand_ins()
+
+    def make_backup(self, folder=""):
+        for name, text in BACKUP_FILES.items():
+            write(os.path.join(self.backup, folder, name), text)
+        for name in DATA_FILES:
+            write(os.path.join(self.backup, folder, "data", name), '{"spare": 1}')
 
     def stand_ins(self):
         real = sys.executable
@@ -120,10 +145,11 @@ case "$*" in *is-active*) [ -n "${{BOT_ACTIVE:-}}" ]; exit $? ;; esac
     def tool(self, name, body):
         write(f"{self.root}/bin/{name}", body, 0o755)
 
-    def setup_sh(self, **extra):
+    def setup_sh(self, backup=None, **extra):
         env = {**self.env, "OPUS_PRESENT": "1", **extra}
-        return subprocess.run(["bash", f"{self.deploy}/setup.sh"], env=env,
-                              capture_output=True, text=True, timeout=120)
+        return subprocess.run(
+            ["bash", f"{self.deploy}/setup.sh", backup or self.backup], env=env,
+            capture_output=True, text=True, timeout=120)
 
     def add_settings(self, text=SETTINGS, mode=0o600):
         write(f"{self.v1home}/bot.env", text, mode)
@@ -183,16 +209,6 @@ class SetupTests(Home):
     def test_refuses_while_the_bot_is_running(self):
         self.assertRefused(self.setup_sh(BOT_ACTIVE="1"), "the bot is running")
 
-    def test_refuses_code_that_cannot_load(self):
-        write(f"{self.deploy}/check_load.py",
-              "import sys\n"
-              "print('zao-fractal-v1: REFUSED: the v1 code cannot start',"
-              " file=sys.stderr)\nsys.exit(1)\n")
-        self.add_settings()
-        self.add_data()
-        self.assertRefused(self.setup_sh(), "do not stop the old bot")
-        self.assertFalse(os.path.exists(self.unit_path()))
-
     def test_unpacks_opus_without_root_when_it_is_missing(self):
         self.add_settings()
         self.add_data()
@@ -203,6 +219,106 @@ class SetupTests(Home):
     def test_says_one_line_when_opus_cannot_be_had(self):
         self.assertRefused(self.setup_sh(OPUS_PRESENT="", NO_APT="1"),
                            "sudo apt install libopus0")
+
+
+class BackupTests(Home):
+    def setUp(self):
+        super().setUp()
+        self.add_settings()
+        self.add_data()
+
+    def installed(self):
+        return tree(f"{self.v1home}/code")
+
+    def test_copies_the_code_without_keys_website_or_data(self):
+        before = tree(self.backup)
+        done = self.setup_sh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(tree(self.backup), before, "the backup changed")
+        copied = []
+        for folder, folders, names in os.walk(f"{self.v1home}/code"):
+            copied += [os.path.relpath(os.path.join(folder, n),
+                                       f"{self.v1home}/code") for n in names]
+        self.assertEqual(sorted(copied),
+                         [".env", "cogs/hello.py", "main.py", "requirements.txt"])
+        self.assertEqual(os.readlink(f"{self.v1home}/code/.env"), "../bot.env")
+        self.assertEqual(os.readlink(f"{self.v1home}/code/data"), "../data")
+        self.assertNotIn("SECRET-IN-BACKUP", done.stdout + done.stderr)
+        self.assertNotIn("OUTPUT-OF-THE-CODE", done.stdout + done.stderr)
+
+    def test_finds_the_code_one_level_inside(self):
+        shutil.rmtree(self.backup)
+        self.make_backup("server-files")
+        done = self.setup_sh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("main.py", self.installed())
+
+    def test_one_line_when_main_or_cogs_is_missing(self):
+        for gone in ("main.py", "cogs"):
+            shutil.rmtree(self.backup)
+            self.make_backup()
+            path = os.path.join(self.backup, gone)
+            shutil.rmtree(path) if gone == "cogs" else os.remove(path)
+            done = self.setup_sh()
+            self.assertRefused(done, "main.py and cogs/")
+            self.assertEqual(done.stderr.count("REFUSED"), 1)
+
+    def test_names_the_command_that_clashes_and_keeps_the_old_code(self):
+        self.assertEqual(self.setup_sh().returncode, 0)
+        good = self.installed()
+        write(f"{self.backup}/cogs/again.py",
+              BACKUP_FILES["cogs/hello.py"].replace("Hello", "Again"))
+        write(f"{self.backup}/main.py", BACKUP_FILES["main.py"]
+              + "    await bot.load_extension('cogs.again')\n")
+        done = self.setup_sh()
+        self.assertRefused(done, "command 'hello' is registered twice")
+        self.assertIn("cogs.again", done.stderr)
+        self.assertEqual(self.installed(), good)
+
+    def test_prints_the_difference_in_packages_and_installs_none(self):
+        write(f"{self.backup}/requirements.txt",
+              "discord.py==1.7.3\nnot-a-locked-package>=1\n"
+              "git+https://SECRET-IN-BACKUP@example.invalid/x.git\n")
+        done = self.setup_sh()
+        self.assertRefused(done, "needs discord.py==1.7.3: the lock has")
+        self.assertIn("needs not-a-locked-package>=1: not in the lock", done.stderr)
+        self.assertIn("line 3 is not a plain package line", done.stderr)
+        self.assertNotIn("SECRET-IN-BACKUP", done.stdout + done.stderr)
+        self.assertFalse(os.path.exists(f"{self.v1home}/code"))
+        installs = [c for c in read(self.calls).splitlines() if c.startswith("pip ")]
+        self.assertEqual(len(installs), 1)
+        self.assertIn("--require-hashes", installs[0])
+
+    def test_load_check_gets_no_real_key_and_no_network(self):
+        write(f"{self.backup}/main.py",
+              "import os, socket\n"
+              "assert os.environ['DISCORD_TOKEN'] == 'not-a-real-token'\n"
+              "assert 'SUPABASE_SERVICE_KEY' not in os.environ\n"
+              "socket.create_connection(('example.invalid', 443))\n")
+        done = self.setup_sh(SUPABASE_SERVICE_KEY="made-up-key")
+        self.assertRefused(done, "network is blocked")
+
+    def test_the_load_check_cannot_change_live_data(self):
+        write(f"{self.backup}/main.py", BACKUP_FILES["main.py"]
+              + "open('data/wallets.json', 'w').write('changed')\n")
+        before = self.snapshot()
+        done = self.setup_sh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_archived_code_is_refused(self):
+        done = self.setup_sh(backup=v1_dir())
+        self.assertRefused(done, "command 'about' is registered twice")
+        self.assertFalse(os.path.exists(self.unit_path()))
+
+    def test_red_control_without_the_load_check_bad_code_gets_in(self):
+        """Proves the refusal above comes from the load check."""
+        script = read(f"{self.deploy}/check_load.py")
+        line = "        asyncio.run(load(code_dir))\n"
+        self.assertIn(line, script)
+        write(f"{self.deploy}/check_load.py", script.replace(line, "        pass\n"))
+        done = self.setup_sh(backup=v1_dir())
+        self.assertEqual(done.returncode, 0, done.stderr)
 
 
 class GuardTests(Home):
@@ -243,10 +359,25 @@ class GuardTests(Home):
         os.remove(f"{self.v1home}/data/wallets.json")
         self.assertRefused(self.guard(), "live data is missing")
 
+    def test_votes_are_never_sent_to_the_placeholder(self):
+        self.mark()
+        base = SETTINGS.replace("WEB_WEBHOOK_URL=http://127.0.0.1:9/\n", "")
+        for extra in ("", "WEB_WEBHOOK_URL=https://your-app.vercel.app/api/webhook\n"):
+            self.add_settings(base + extra)
+            self.assertRefused(self.guard(), "WEB_WEBHOOK_URL")
+
+    def test_repo_data_ids_match_the_archived_code(self):
+        for name, blob in REPO_DATA.items():
+            with open(os.path.join(v1_dir(), "data", name), "rb") as handle:
+                body = handle.read()
+            got = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+            self.assertEqual(got, blob, name)
+
     def test_the_repo_copy_needs_an_explicit_yes(self):
         self.mark()
         for name in DATA_FILES:
-            shutil.copy(f"{self.source}/data/{name}", f"{self.v1home}/data/{name}")
+            shutil.copy(os.path.join(v1_dir(), "data", name),
+                        f"{self.v1home}/data/{name}")
         self.assertRefused(self.guard(), "identical to the old copy")
         self.mark("ACCEPT-REPO-DATA")
         self.assertEqual(self.guard().returncode, 0)
