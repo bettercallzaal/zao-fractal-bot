@@ -33,7 +33,7 @@ async function game(threadId: string, people: number) {
       discord.dispatch(
         client,
         discord.makeButtonInteraction({
-          customId: `fractal_vote:${threadId}:${candidate}`,
+          customId: discord.voteId(threadId, candidate),
           userId: voter,
           channel: thread,
         }),
@@ -83,7 +83,7 @@ describe('votes that arrive at the same moment', () => {
     const said = g.discord.calls
       .filter((c) => c.type === 'followUp')
       .map((c) => (c.payload as { content: string }).content);
-    expect(said.filter((t) => t.includes('NOT recorded'))).toHaveLength(1);
+    expect(said.filter((t) => t.includes('did not save properly'))).toHaveLength(1);
     expect(g.levelsWon()).toHaveLength(0);
     await g.vote('v1', 'v2');
     expect(g.levelsWon()).toHaveLength(1);

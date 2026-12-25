@@ -4,8 +4,7 @@
 //
 // Same guard as fakeSupabase: every write goes through assertWritable, so an
 // unknown column or a value a CHECK refuses throws here. It also enforces the
-// one rule the rescue commands lean on: migration 0007's single active game
-// per thread. Only the query shapes gameRepo uses exist.
+// two uniqueness rules a second game in one thread runs into. Only the query shapes gameRepo uses exist.
 
 import { assertWritable } from './assertWritable.js';
 import { buildSchema } from './schemaFromMigrations.js';
@@ -21,10 +20,17 @@ export function memorySupabase() {
   let ids = 0;
   const rowsOf = (table: string) => (tables[table] ??= []);
 
-  function breaksOneActivePerThread(table: string): boolean {
-    if (table !== 'fractal_sessions') return false;
-    const active = rowsOf(table).filter((r) => r.status === 'active' && r.thread_id);
-    return new Set(active.map((r) => r.thread_id)).size !== active.length;
+  function brokenRule(table: string): string | null {
+    if (table !== 'fractal_sessions') return null;
+    const repeats = (values: unknown[]) => new Set(values).size !== values.length;
+    const rows = rowsOf(table);
+    if (repeats(rows.filter((r) => r.status === 'active' && r.thread_id).map((r) => r.thread_id))) {
+      return 'fractal_sessions_one_active_per_thread';
+    }
+    // ZAO OS upserts on this column, which Postgres only allows if it is unique
+    // (ZAOOS src/app/api/fractals/webhook/route.ts:266, and research doc 114).
+    const linked = rows.filter((r) => r.discord_thread_id).map((r) => r.discord_thread_id);
+    return repeats(linked) ? 'fractal_sessions discord_thread_id is not unique' : null;
   }
 
   function query(table: string, op: string, run: (match: (r: Row) => boolean) => Row[]) {
@@ -41,9 +47,10 @@ export function memorySupabase() {
       }
       const before = structuredClone(rowsOf(table));
       const out = run((r) => filters.every((f) => f(r)));
-      if (breaksOneActivePerThread(table)) {
+      const broken = brokenRule(table);
+      if (broken) {
         tables[table] = before;
-        return { data: null, error: { message: 'fractal_sessions_one_active_per_thread' } };
+        return { data: null, error: { message: broken } };
       }
       const rows = structuredClone(out);
       if (orderBy) {

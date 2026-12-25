@@ -22,7 +22,7 @@ import type { GameState, Participant, RankedMember } from '../game/session.js';
 export interface StoredSession {
   sessionId: string;
   state: GameState;
-  /** Who hosts this game. Null only for a row that never recorded one. */
+  /** Who hosts this game. Null after the host was removed. */
   facilitatorDiscordId: string | null;
 }
 
@@ -274,7 +274,13 @@ export async function loadSessionByThread(
 
   return {
     sessionId: row.id,
-    facilitatorDiscordId: row.facilitator_discord_id ?? null,
+    // A removed host has no rights here, even if the bot died before the
+    // session row said so.
+    facilitatorDiscordId: allRosterRows.some(
+      (r) => isRemovedRow(r) && r.discord_id === row.facilitator_discord_id,
+    )
+      ? null
+      : (row.facilitator_discord_id ?? null),
     state: {
       threadId: row.thread_id,
       meetingNumber: row.meeting_number ?? 0,
@@ -373,9 +379,10 @@ export async function updateSession(
   sessionId: string,
   patch: {
     status?: GameState['status'];
-    facilitator_discord_id?: string;
+    facilitator_discord_id?: string | null;
     participant_count?: number;
     completed_at?: string;
+    discord_thread_id?: null;
     notes?: string;
   },
 ): Promise<void> {
@@ -447,14 +454,59 @@ export async function resolveRound(
   if (error) throw new Error(`resolveRound: ${error.message}`);
 }
 
+/** Saved Respect that says something else than the votes do. Nobody can tell
+ * from here which is right, so nothing is written. */
+export class SavedScoresMismatch extends Error {}
+
+/** Whether this exact ranking is already stored. Throws SavedScoresMismatch if
+ * something else is. */
+export async function scoresAreSaved(
+  sb: SupabaseClient,
+  args: { sessionId: string; ranking: RankedMember[] },
+): Promise<boolean> {
+  const { data, error } = await sb
+    .from('fractal_scores')
+    .select('discord_id, rank, level, score, respect_points')
+    .eq('session_id', args.sessionId);
+  if (error) throw new Error(`scoresAreSaved: ${error.message}`);
+  const saved = (data ?? []) as {
+    discord_id: string | null;
+    rank: number;
+    level: number | null;
+    score: number | string;
+    respect_points: number | string | null;
+  }[];
+  if (saved.length === 0) return false;
+
+  const key = (...parts: unknown[]) => parts.join('/');
+  const have = saved
+    .map((r) =>
+      key(r.discord_id, Number(r.rank), Number(r.level), Number(r.score), Number(r.respect_points)),
+    )
+    .sort();
+  const want = args.ranking
+    .map((r) => key(r.discordId, r.rank, r.level, r.respectPoints, r.respectPoints))
+    .sort();
+  if (have.join() !== want.join()) {
+    throw new SavedScoresMismatch(
+      `The Respect already saved for session ${args.sessionId} does not match its votes`,
+    );
+  }
+  return true;
+}
+
+export async function hasScores(sb: SupabaseClient, sessionId: string): Promise<boolean> {
+  const { data, error } = await sb.from('fractal_scores').select('id').eq('session_id', sessionId);
+  if (error) throw new Error(`hasScores: ${error.message}`);
+  return ((data ?? []) as unknown[]).length > 0;
+}
+
 export async function completeSession(
   sb: SupabaseClient,
   args: { sessionId: string; ranking: RankedMember[] },
 ): Promise<void> {
   // A retry after the second write below failed must not pay everyone twice.
-  const saved = await sb.from('fractal_scores').select('id').eq('session_id', args.sessionId);
-  if (saved.error) throw new Error(`completeSession (check): ${saved.error.message}`);
-  if (((saved.data ?? []) as unknown[]).length === 0) {
+  if (!(await scoresAreSaved(sb, args))) {
     const scores = await sb.from('fractal_scores').insert(
       args.ranking.map((r) => ({
         session_id: args.sessionId,

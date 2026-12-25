@@ -1,8 +1,10 @@
 // /fractal: how a host gets a stuck game moving again. Adapter only - the
 // rules are in src/game/session.ts and the saving in src/commands/respectGame.ts.
 //
-// Nothing here can pick a winner. v1 could (force round, declare winner); that
-// overrides the room's vote, so it is Zaal's call and is not built.
+// v1 could also set a result by hand (force round, declare winner). That
+// overrides the room's vote, so it is Zaal's call and is not built. A host can
+// still affect a result by adding or removing voters, which is why every change
+// is announced in the thread with who made it.
 
 import {
   type AnyThreadChannel,
@@ -18,7 +20,7 @@ import { MAX_GROUP_MEMBERS } from '@fractalbot/shared';
 import {
   addFractalPerson,
   changeFractalHost,
-  endFractalEarly,
+  endFractal,
   pauseFractal,
   removeFractalPerson,
   resetFractalVotes,
@@ -29,14 +31,22 @@ import {
   activeCandidates,
   awaitingVoters,
   introVoters,
+  isFinishPending,
   type GameState,
   type RosterRefusal,
   voters,
   votesNeeded,
 } from '../game/session.js';
-import type { StoredSession } from '../lib/gameRepo.js';
+import { SavedScoresMismatch, type StoredSession } from '../lib/gameRepo.js';
 import { withThreadLock } from '../lib/threadLock.js';
-import { live, openGame, resultsMessage, votingMessage } from './gameCommands.js';
+import {
+  FINISH_PENDING,
+  live,
+  mismatchMessage,
+  openGame,
+  resultsMessage,
+  votingMessage,
+} from './gameCommands.js';
 
 // No setDefaultMemberPermissions, unlike /start: a host changed mid-game may be
 // an ordinary member, and Discord would hide the command from them. mayRescue
@@ -75,7 +85,7 @@ export const fractalCommand = new SlashCommandBuilder()
       .addUserOption((o) => o.setName('person').setDescription('The new host').setRequired(true)),
   )
   .addSubcommand((s) =>
-    s.setName('end').setDescription('Close this fractal early. No Respect is saved.'),
+    s.setName('end').setDescription('Close this fractal. Unless every level is decided, no Respect is saved.'),
   );
 
 function mayRescue(interaction: ChatInputCommandInteraction, game: StoredSession): boolean {
@@ -105,6 +115,7 @@ const threshold = (state: GameState) =>
 
 export function statusMessage(game: StoredSession): string {
   const { state } = game;
+  if (isFinishPending(state)) return `${FINISH_PENDING}\n${levelsSoFar(state)}`;
   const counts = activeCandidates(state)
     .map((c) => ({
       id: c.discordId,
@@ -114,7 +125,7 @@ export function statusMessage(game: StoredSession): string {
   return [
     `Fractal ${state.meetingNumber}, group ${state.groupNumber}. ` +
       (state.status === 'paused' ? 'Paused.' : 'Voting is open.'),
-    `Host: ${game.facilitatorDiscordId ? mention(game.facilitatorDiscordId) : 'not recorded'}`,
+    `Host: ${game.facilitatorDiscordId ? mention(game.facilitatorDiscordId) : 'nobody. An admin can choose one with /fractal host.'}`,
     `Level ${state.currentLevel}. ${threshold(state)}`,
     `Votes so far: ${counts.map((c) => `${mention(c.id)} ${c.votes}`).join(', ')}`,
     `Still to vote: ${list(awaitingVoters(state))}`,
@@ -124,7 +135,7 @@ export function statusMessage(game: StoredSession): string {
 }
 
 /** What the thread sees after a change: who did it and what follows from it. */
-function announcement(news: string, out: RescueOutcome): string | ReturnType<typeof votingMessage> {
+function announcement(sessionId: string, news: string, out: RescueOutcome): string | ReturnType<typeof votingMessage> {
   const decided = out.roundWinnerId
     ? `\nThe votes already cast decide it. Level ${out.state.currentLevel + 1}: ${mention(out.roundWinnerId)}.`
     : '';
@@ -132,7 +143,7 @@ function announcement(news: string, out: RescueOutcome): string | ReturnType<typ
   if (out.state.status === 'paused') {
     return `${news}\nVoting is paused. /fractal resume opens it again.`;
   }
-  return votingMessage(out.state, `${news}${decided}\n${threshold(out.state)}\n\n`);
+  return votingMessage(sessionId, out.state, `${news}${decided}\n${threshold(out.state)}\n\n`);
 }
 
 /** Runs one subcommand. Returns the private reply; public news goes through
@@ -149,11 +160,19 @@ async function rescue(
   const { state } = game;
   const ctx = { supabase };
 
-  const apply = async (out: RescueOutcome, news: string): Promise<string> => {
+  if (isFinishPending(state) && !['status', 'end', 'host'].includes(sub)) {
+    return `${FINISH_PENDING} Nothing was changed.`;
+  }
+
+  const apply = async (
+    out: RescueOutcome,
+    news: string,
+    facilitatorDiscordId = game.facilitatorDiscordId,
+  ): Promise<string> => {
     if (out.refused) return `${REFUSED[out.refused]} Nothing was changed.`;
     if (out.sessionComplete) live.delete(channel.id);
-    else live.set(channel.id, { ...game, state: out.state });
-    await announce(announcement(news, out));
+    else live.set(channel.id, { ...game, facilitatorDiscordId, state: out.state });
+    await announce(announcement(game.sessionId, news, out));
     return 'Done.';
   };
 
@@ -178,10 +197,13 @@ async function rescue(
     case 'remove': {
       const person = interaction.options.getUser('person', true);
       const level = state.winners.find((w) => w.discordId === person.id)?.level;
+      const wasHost = person.id === game.facilitatorDiscordId;
       return apply(
         await removeFractalPerson(game, person.id, ctx),
         `${by} removed ${mention(person.id)}. They no longer vote` +
-          (level ? `, and they keep level ${level}.` : ' and are no longer ranked.'),
+          (level ? `, and they keep level ${level}.` : ' and are no longer ranked.') +
+          (wasHost ? ' This fractal has no host now. An admin can choose one with /fractal host.' : ''),
+        wasHost ? null : game.facilitatorDiscordId,
       );
     }
 
@@ -222,14 +244,22 @@ async function rescue(
       return 'Done.';
     }
 
-    case 'end':
-      await endFractalEarly(game, ctx);
+    case 'end': {
+      const out = await endFractal(game, ctx);
       live.delete(channel.id);
+      if (out.ranking) {
+        await announce(
+          `${by} finished saving this fractal. Every level was already decided.\n\n` +
+            resultsMessage(out.ranking),
+        );
+        return 'Done.';
+      }
       await announce(
         `${by} ended this fractal early. No Respect was saved.\n${levelsSoFar(state)}\n` +
           'A new /start can run in this thread.',
       );
       return 'Done.';
+    }
 
     default:
       return `Unknown command: ${sub}`;
@@ -281,6 +311,10 @@ async function handleFractal(
     // Some of it may be saved. Forget the copy in memory so the next vote or
     // command starts from what the database really holds.
     live.delete(channel.id);
+    if (err instanceof SavedScoresMismatch) {
+      await interaction.editReply(mismatchMessage(err));
+      return;
+    }
     await interaction.editReply(
       `That did not finish. Check /fractal status before you try again. ${String(err)}`,
     );

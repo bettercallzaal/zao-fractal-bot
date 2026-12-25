@@ -11,6 +11,7 @@ import {
   addPerson,
   castVote,
   finalRanking,
+  isFinishPending,
   type GameState,
   type Participant,
   type RankedMember,
@@ -75,6 +76,7 @@ export async function castFractalVote(
     return { ...outcome, sessionId: params.sessionId, ranking: null };
   }
 
+  await refuseMismatch(params.sessionId, outcome, ctx);
   await repo.recordVote(ctx.supabase, {
     sessionId: params.sessionId,
     level: levelBefore,
@@ -85,6 +87,17 @@ export async function castFractalVote(
 
   const ranking = await saveOutcome(params.sessionId, levelBefore, outcome, ctx);
   return { ...outcome, sessionId: params.sessionId, ranking };
+}
+
+/** Called before the first write of anything that could end the game. If other
+ * scores are already stored for this session it throws, and nothing changes. */
+async function refuseMismatch(
+  sessionId: string,
+  outcome: SettleOutcome,
+  ctx: GameActionContext,
+): Promise<void> {
+  if (!outcome.sessionComplete) return;
+  await repo.scoresAreSaved(ctx.supabase, { sessionId, ranking: finalRanking(outcome.state) });
 }
 
 /** Saves a level that was just decided and, if that ended the game, the
@@ -118,8 +131,9 @@ async function saveOutcome(
 }
 
 // Host rescue. Each of these saves first and returns the new state after, the
-// same order as a vote. None of them picks a winner: a level is only ever
-// decided by the votes the room cast.
+// same order as a vote. None of them sets a result directly, but a host can
+// still affect one: adding or removing people changes who votes and how many
+// votes are needed. That is why every change is announced in the thread.
 
 interface OpenGame {
   sessionId: string;
@@ -150,9 +164,10 @@ export async function resumeFractal(
   game: OpenGame,
   ctx: GameActionContext,
 ): Promise<RescueOutcome> {
-  await repo.updateSession(ctx.supabase, game.sessionId, { status: 'active' });
   // Somebody may have been removed during the pause.
   const settled = settleRound({ ...game.state, status: 'active' });
+  await refuseMismatch(game.sessionId, settled, ctx);
+  await repo.updateSession(ctx.supabase, game.sessionId, { status: 'active' });
   const ranking = await saveOutcome(game.sessionId, game.state.currentLevel, settled, ctx);
   return { ...settled, ranking };
 }
@@ -167,7 +182,7 @@ export async function resetFractalVotes(
 }
 
 export async function removeFractalPerson(
-  game: OpenGame,
+  game: OpenGame & { facilitatorDiscordId: string | null },
   discordId: string,
   ctx: GameActionContext,
 ): Promise<RescueOutcome> {
@@ -175,10 +190,15 @@ export async function removeFractalPerson(
   const { state: next, refused } = removePerson(state, discordId);
   if (refused) return unchanged(state, refused);
 
+  const settled = settleRound(next);
+  await refuseMismatch(sessionId, settled, ctx);
+
   await repo.markRemoved(ctx.supabase, { sessionId, discordId });
   await repo.clearVotes(ctx.supabase, { sessionId, level: state.currentLevel, discordId });
+  if (discordId === game.facilitatorDiscordId) {
+    await repo.updateSession(ctx.supabase, sessionId, { facilitator_discord_id: null });
+  }
   await saveRoom(sessionId, next, ctx);
-  const settled = settleRound(next);
   const ranking = await saveOutcome(sessionId, state.currentLevel, settled, ctx);
   return { ...settled, ranking };
 }
@@ -231,20 +251,37 @@ export async function changeFractalHost(
   await repo.updateSession(ctx.supabase, sessionId, { facilitator_discord_id: discordId });
 }
 
-/** Ends a game early. Writes no fractal_scores at all: those rows are what a
- * human reads when building an onchain award, and an unfinished ranking is not
- * one. Levels already decided stay in discord_fractal_rounds.
+/** Closes a game. If every level was decided and only the saving stopped
+ * partway, this finishes the save and returns the ranking.
  *
- * The status is 'completed' because the ZAO OS dashboard knows only active,
- * paused and completed (spec 2026-09-01 section 5.2); the note says why there
- * are no scores. */
-export async function endFractalEarly(
-  game: OpenGame,
-  ctx: GameActionContext,
-): Promise<void> {
-  await repo.updateSession(ctx.supabase, game.sessionId, {
+ * Otherwise it writes no fractal_scores at all: those rows are what a human
+ * reads when building an onchain award, and an unfinished ranking is not one.
+ * Levels already decided stay in discord_fractal_rounds.
+ *
+ * The status is 'completed' because ZAO OS knows only active, paused and
+ * completed (spec 2026-09-01 section 5.2). 'paused' would show it as a live
+ * game. The note says why there are no scores. discord_thread_id is cleared,
+ * thread_id is kept: ZAO OS lists a recent game only with that link, and
+ * treats it as unique, so keeping it could block the next /start here. */
+export async function endFractal(game: OpenGame, ctx: GameActionContext): Promise<RescueOutcome> {
+  const { sessionId, state } = game;
+  if (isFinishPending(state) || (await repo.hasScores(ctx.supabase, sessionId))) {
+    const settled = settleRound({ ...state, status: 'active' });
+    if (!settled.sessionComplete) {
+      throw new repo.SavedScoresMismatch(
+        `Respect is already saved for session ${sessionId}, but its votes do not decide every level`,
+      );
+    }
+    await refuseMismatch(sessionId, settled, ctx);
+    const ranking = await saveOutcome(sessionId, state.currentLevel, settled, ctx);
+    return { ...settled, ranking };
+  }
+
+  await repo.updateSession(ctx.supabase, sessionId, {
     status: 'completed',
     completed_at: new Date().toISOString(),
-    notes: `Ended early by the host or an admin at level ${game.state.currentLevel}. No scores were saved.`,
+    notes: `Ended early by the host or an admin at level ${state.currentLevel}. No scores were saved.`,
+    discord_thread_id: null,
   });
+  return unchanged({ ...state, status: 'completed' });
 }

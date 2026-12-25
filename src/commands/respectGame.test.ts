@@ -95,6 +95,7 @@ describe('castFractalVote', () => {
     vi.spyOn(repo, 'recordVote').mockResolvedValue(undefined);
     vi.spyOn(repo, 'resolveRound').mockResolvedValue(undefined);
     const complete = vi.spyOn(repo, 'completeSession').mockResolvedValue(undefined);
+    vi.spyOn(repo, 'scoresAreSaved').mockResolvedValue(false);
 
     let out = await castFractalVote(
       { sessionId: 'sess-1', state: freshState(), voterDiscordId: 'u1', candidateDiscordId: 'u2' },

@@ -415,6 +415,15 @@ export function removePerson(
     votes: Object.fromEntries(
       Object.entries(state.votes).filter(([voter, candidate]) => voter !== id && candidate !== id),
     ),
+    // Same for the log of the open level, so the record of a decided level
+    // lists only votes that could count towards it.
+    ...(state.voteLog
+      ? {
+          voteLog: state.voteLog
+            .filter((e) => e.voterDiscordId !== id && e.candidateDiscordId !== id)
+            .map((e, i) => ({ ...e, index: i + 1 })),
+        }
+      : {}),
   };
 
   // The same floors startSession sets, so a host cannot remove their way into
@@ -427,6 +436,13 @@ export function removePerson(
   return { state: next };
 }
 
+/** Every level is decided and voting is on, yet the game is still open. That
+ * only happens when the last save stopped partway: it needs finishing, not
+ * more votes. */
+export function isFinishPending(state: GameState): boolean {
+  return state.status === 'active' && activeCandidates(state).length <= 1;
+}
+
 export interface SettleOutcome {
   state: GameState;
   roundWinnerId: string | null;
@@ -436,8 +452,9 @@ export interface SettleOutcome {
 
 /** Re-reads the votes already cast against the room as it is now. castVote only
  * looks when somebody votes, so without this a round that was waiting for one
- * person would stay stuck after that person is removed. It decides nothing the
- * votes do not already decide, and does nothing while paused. */
+ * person would stay stuck after that person is removed. It only counts votes
+ * the room cast, but who is in the room changes the bar, so adding or removing
+ * someone can change the result. It does nothing while paused. */
 export function settleRound(state: GameState, rule: VoteRule = getVoteRule()): SettleOutcome {
   const open: SettleOutcome = { state, roundWinnerId: null, sessionComplete: false };
   if (state.status !== 'active') return open;

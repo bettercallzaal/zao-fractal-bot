@@ -1,4 +1,4 @@
-import { PermissionFlagsBits } from 'discord.js';
+import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadSessionByThread } from '../lib/gameRepo.js';
 import { memorySupabase } from '../lib/testing/memorySupabase.js';
@@ -61,11 +61,11 @@ async function game(people: number, rule = 'strict_majority') {
       );
       return texts('editReply', 'content').at(-1) ?? '';
     },
-    vote: async (voter: string, candidate: string) => {
+    vote: async (voter: string, candidate: string, customId?: string) => {
       await discord.dispatch(
         client,
         discord.makeButtonInteraction({
-          customId: `fractal_vote:${threadId}:${candidate}`,
+          customId: customId ?? discord.voteId(threadId, candidate),
           userId: voter,
           channel: thread,
         }),
@@ -80,7 +80,7 @@ async function game(people: number, rule = 'strict_majority') {
       };
       return (last.components ?? [])
         .flatMap((row) => row.toJSON().components)
-        .map((b) => b.custom_id?.split(':')[2]);
+        .map((b) => b.custom_id?.split(':').at(-1));
     },
     /** Same database, empty memory. */
     restart: async () => {
@@ -292,29 +292,6 @@ describe('/fractal remove', () => {
     await g.run('resume');
     expect(g.posts().at(-1)).toContain('Level 6: <@p1>');
   });
-
-  it('a retry after a half-saved finish does not write the scores twice', async () => {
-    const g = await game(3);
-    for (const v of ['p1', 'p2', 'p3']) await g.vote(v, 'p1');
-    // Two session updates happen: the head count, then the finish. Fail the finish.
-    const from = g.sb.from.bind(g.sb);
-    let updates = 0;
-    vi.spyOn(g.sb, 'from').mockImplementation((table: string) => {
-      const real = from(table);
-      return {
-        ...real,
-        update: (payload: Record<string, unknown>) => {
-          if (table === 'fractal_sessions' && ++updates === 2) g.sb.failNext(table, 'update');
-          return real.update(payload);
-        },
-      };
-    });
-    expect(await g.run('remove', { person: 'p3' })).toContain('did not finish');
-    await g.run('pause');
-    await g.run('resume');
-    expect(g.sb.rowsOf('fractal_scores').map((r) => r.discord_id)).toEqual(['p1', 'p2']);
-    expect(g.sb.rowsOf('fractal_sessions')[0].status).toBe('completed');
-  });
 });
 
 describe('/fractal add', () => {
@@ -408,6 +385,8 @@ describe('/fractal end', () => {
     expect(g.posts().at(-1)).toContain('Level 6: <@p1>');
     expect(g.sb.rowsOf('fractal_sessions')[0]).toMatchObject({ status: 'completed' });
     expect(String(g.sb.rowsOf('fractal_sessions')[0].notes)).toContain('No scores were saved');
+    // ZAO OS lists recent games by this link; an unscored one is not a result.
+    expect(g.sb.rowsOf('fractal_sessions')[0].discord_thread_id).toBeNull();
     expect(await g.vote('p1', 'p2')).toContain('not open');
 
     await g.start();
@@ -447,5 +426,208 @@ describe('commands and votes at the same moment', () => {
     const g = await game(3);
     await Promise.all([g.run('pause'), g.vote('p1', 'p2')]);
     expect(g.sb.rowsOf('discord_fractal_votes')).toHaveLength(0);
+  });
+});
+
+describe('late clicks', () => {
+  const buttonFor = (ids: string[], candidate: string) => ids.find((id) => id.endsWith(`:${candidate}`))!;
+
+  it('half_first, six at once and split 3-3: the click after the decision is refused', async () => {
+    const g = await game(6, 'half_first');
+    const picks = ['p1', 'p2', 'p1', 'p2', 'p1', 'p2'];
+    await Promise.all(picks.map((c, i) => g.vote(`p${i + 1}`, c)));
+    const state = await g.saved();
+    expect(state?.winners).toEqual([{ level: 6, discordId: 'p1' }]);
+    expect(state?.votes).toEqual({});
+    const refused = g.discord.calls.filter((c) => c.type === 'followUp').at(-1)?.payload as {
+      content: string;
+      flags?: number;
+    };
+    expect(refused.content).toContain('earlier level or game');
+    expect(refused.flags).toBe(MessageFlags.Ephemeral);
+  });
+
+  it('buttons from an ended game do not vote in the next one, also after a restart', async () => {
+    const g = await game(3);
+    const old = buttonFor(g.discord.postedButtons(g.thread.id), 'p2');
+    await g.run('end');
+    await g.start();
+    expect(await g.vote('p1', 'p2', old)).toContain('earlier level or game');
+    await g.restart();
+    expect(await g.vote('p1', 'p2', old)).toContain('earlier level or game');
+    expect(g.sb.rowsOf('discord_fractal_votes')).toEqual([]);
+    expect(await g.vote('p1', 'p2')).toContain('voted for');
+  });
+
+  it('a button from before this version is refused, not ignored and not counted', async () => {
+    const g = await game(3);
+    expect(await g.vote('p1', 'p2', `fractal_vote:${g.thread.id}:p2`)).toContain(
+      'earlier level or game',
+    );
+    expect(g.sb.rowsOf('discord_fractal_votes')).toEqual([]);
+  });
+});
+
+describe('when the last save fails after the scores are stored', () => {
+  /** Three people, both levels voted, scores in, "completed" not written. */
+  async function halfSaved() {
+    const g = await game(3);
+    for (const v of ['p1', 'p2', 'p3']) await g.vote(v, 'p1');
+    await g.vote('p1', 'p2');
+    await g.vote('p2', 'p2');
+    g.sb.failNext('fractal_sessions', 'update');
+    await g.vote('p3', 'p2');
+    expect(g.sb.rowsOf('fractal_scores')).toHaveLength(3);
+    expect(g.sb.rowsOf('fractal_sessions')[0].status).toBe('active');
+    return g;
+  }
+  const scores = (g: Awaited<ReturnType<typeof game>>) =>
+    g.sb.rowsOf('fractal_scores').map((r) => [r.discord_id, r.respect_points]);
+  const RESULT = [['p1', 110], ['p2', 68], ['p3', 42]];
+
+  it('end finishes the save and does not claim that nothing was saved', async () => {
+    const g = await halfSaved();
+    expect(await g.run('status')).toContain('not fully saved');
+    expect(await g.run('end')).toBe('Done.');
+    expect(g.posts().at(-1)).toContain('Fractal complete and recorded');
+    expect(g.posts().join()).not.toContain('No Respect was saved');
+    expect(scores(g)).toEqual(RESULT);
+    const row = g.sb.rowsOf('fractal_sessions')[0];
+    expect(row.status).toBe('completed');
+    expect(row.notes).toBeNull();
+  });
+
+  it('voting differently afterwards changes neither the result nor the scores', async () => {
+    const g = await halfSaved();
+    const rounds = structuredClone(g.sb.rowsOf('discord_fractal_rounds'));
+    for (const v of ['p1', 'p2', 'p3']) {
+      expect(await g.vote(v, 'p3')).toContain('not fully saved');
+    }
+    expect(g.sb.rowsOf('discord_fractal_rounds')).toEqual(rounds);
+    expect(scores(g)).toEqual(RESULT);
+    await g.run('end');
+    expect(scores(g)).toEqual(RESULT);
+  });
+
+  it.each(['pause', 'reset_votes', 'add', 'remove'])('%s cannot reopen it', async (sub) => {
+    const g = await halfSaved();
+    const before = structuredClone(g.sb.tables);
+    expect(await g.run(sub, { person: sub === 'add' ? 'late' : 'p3' })).toContain('not fully saved');
+    expect(g.sb.tables).toEqual(before);
+  });
+
+  it('end also finishes when the scores themselves failed to save', async () => {
+    const g = await game(2);
+    await g.vote('p1', 'p1');
+    g.sb.failNext('fractal_scores', 'insert');
+    await g.vote('p2', 'p1');
+    expect(g.sb.rowsOf('fractal_scores')).toEqual([]);
+    await g.run('end');
+    expect(scores(g)).toEqual([['p1', 110], ['p2', 68]]);
+  });
+
+  it('end: saved scores that do not match are refused, reported and left alone', async () => {
+    const g = await halfSaved();
+    g.sb.rowsOf('fractal_scores')[1].respect_points = 110;
+    const before = structuredClone(g.sb.tables);
+    const said = await g.run('end');
+    expect(said).toContain('do not match');
+    expect(said).toContain('Nothing was changed');
+    expect(g.sb.tables).toEqual(before);
+  });
+
+  it('end: scores saved while levels are still open are refused and left alone', async () => {
+    const g = await game(3);
+    g.sb.rowsOf('fractal_scores').push({
+      id: 'x',
+      session_id: g.sb.rowsOf('fractal_sessions')[0].id,
+      discord_id: 'p2',
+    });
+    const before = structuredClone(g.sb.tables);
+    expect(await g.run('end')).toContain('Nothing was changed');
+    expect(g.sb.tables).toEqual(before);
+  });
+
+  it('a deciding vote: saved scores that do not match stop it, and the host is told', async () => {
+    const g = await game(2);
+    await g.vote('p1', 'p1');
+    g.sb.rowsOf('fractal_scores').push({
+      id: 'x',
+      session_id: g.sb.rowsOf('fractal_sessions')[0].id,
+      discord_id: 'p2',
+      rank: 1,
+      level: 6,
+      score: 110,
+      respect_points: 110,
+    });
+    const before = structuredClone(g.sb.tables);
+    const said = await g.vote('p2', 'p1');
+    expect(said).toContain('do not match');
+    expect(said).toContain(`<@${HOST}>`);
+    expect(g.sb.tables).toEqual(before);
+  });
+});
+
+describe('a host who is removed', () => {
+  it('loses /fractal for this game, also after a restart and after coming back', async () => {
+    const g = await game(4);
+    await g.run('host', { person: 'p1' });
+    const admin = { permissions: [PermissionFlagsBits.Administrator] };
+    await g.run('remove', { person: 'p1', ...admin }, 'adm');
+    expect(g.posts().at(-1)).toContain('no host');
+    expect(await g.run('status', {}, 'p1')).toContain('Only the host');
+    await g.restart();
+    expect(await g.run('status', {}, 'p1')).toContain('Only the host');
+    await g.run('add', { person: 'p1', ...admin }, 'adm');
+    expect(await g.run('status', {}, 'p1')).toContain('Only the host');
+    expect(await g.run('host', { person: 'p2', ...admin }, 'adm')).toBe('Done.');
+    expect(await g.run('status', {}, 'p2')).toContain('Host: <@p2>');
+  });
+
+  it('loses it even if the save stopped right after the removal', async () => {
+    const g = await game(4);
+    await g.run('host', { person: 'p1' });
+    g.sb.failNext('fractal_sessions', 'update');
+    await g.run('remove', { person: 'p1', permissions: [PermissionFlagsBits.Administrator] }, 'adm');
+    expect(await g.run('status', {}, 'p1')).toContain('Only the host');
+  });
+});
+
+describe('a split /start', () => {
+  it('a command in a new thread waits until that game is fully saved', async () => {
+    const discord = fakeDiscord();
+    const sb = memorySupabase();
+    const client = discord.makeClient();
+    registerGameCommands(client, sb as never);
+    registerHostCommands(client, sb as never);
+    const fresh = discord.makeThread({ id: 'split-new' });
+    const parent = discord.makeParentChannel({ id: 'par', createOutcomes: { 0: { thread: fresh } } });
+    const members = Array.from({ length: 7 }, (_, i) => ({ id: `s${i}` }));
+    const thread = discord.makeThread({ id: 'split-old', members, parent });
+
+    // The session row exists, the roster does not yet: exactly the bad moment.
+    const from = sb.from.bind(sb);
+    let early: Promise<void> | undefined;
+    vi.spyOn(sb, 'from').mockImplementation((table: string) => {
+      const real = from(table);
+      if (table !== 'discord_roster' || early) return real;
+      early = discord.dispatch(
+        client,
+        discord.makeFractalInteraction({ sub: 'status', userId: HOST, channel: fresh }),
+      );
+      // A slow write, so an unqueued command would read the empty roster.
+      const slowInsert = async (payload: Record<string, unknown>[]) => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return real.insert(payload);
+      };
+      return { ...real, insert: slowInsert as never };
+    });
+    await discord.dispatch(
+      client,
+      discord.makeChatInputInteraction({ meetingNumber: 9, channel: thread, userId: HOST }),
+    );
+    await early;
+    const replies = discord.calls.filter((c) => c.type === 'editReply').map((c) => String(c.content));
+    expect(replies.some((r) => r.includes('Votes needed for a level: 3 of 4'))).toBe(true);
   });
 });

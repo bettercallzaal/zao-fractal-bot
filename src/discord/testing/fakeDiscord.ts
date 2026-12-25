@@ -299,6 +299,27 @@ export function fakeDiscord() {
     return interaction as unknown as ButtonInteraction;
   }
 
+  /** Ids of every vote button posted in a thread, newest message first. Tests
+   * press what was really posted rather than writing the id format out again. */
+  function postedButtons(threadId: string): string[] {
+    return calls
+      .filter((c) => c.type === 'send' && c.threadId === threadId)
+      .reverse()
+      .flatMap((c) => {
+        const rows = (c.payload as { components?: { toJSON(): unknown }[] }).components ?? [];
+        return rows.flatMap((r) =>
+          (r.toJSON() as { components: { custom_id: string }[] }).components.map((b) => b.custom_id),
+        );
+      });
+  }
+
+  /** The newest button, pointed at any candidate, posted or not. */
+  function voteId(threadId: string, candidateId: string): string {
+    const newest = postedButtons(threadId)[0];
+    if (!newest) throw new Error(`fakeDiscord: no vote buttons were posted in ${threadId}`);
+    return [...newest.split(':').slice(0, -1), candidateId].join(':');
+  }
+
   function makeClient(): Client {
     // Genuine discord.js Client - see the file header. Never connected.
     return new Client({ intents: [] });
@@ -333,6 +354,8 @@ export function fakeDiscord() {
     makeChatInputInteraction,
     makeFractalInteraction,
     makeButtonInteraction,
+    postedButtons,
+    voteId,
     makeClient,
     dispatch: dispatchInteraction,
   };

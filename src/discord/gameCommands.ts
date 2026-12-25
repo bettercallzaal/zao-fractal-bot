@@ -14,21 +14,28 @@ import {
   SlashCommandBuilder,
 } from 'discord.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { MAX_GROUP_MEMBERS } from '@fractalbot/shared';
+import { getVoteRule, MAX_GROUP_MEMBERS } from '@fractalbot/shared';
 import {
   activeCandidates,
   awaitingVoters,
+  isFinishPending,
   voters,
+  votesNeeded,
   type GameState,
   type Participant,
   type RankedMember,
 } from '../game/session.js';
 import { formatSplitSummary, needsSplit, planSplitGroups, type GroupOutcome } from '../game/split.js';
 import { castFractalVote, startFractal } from '../commands/respectGame.js';
-import { hasOpenSession, loadSessionByThread, type StoredSession } from '../lib/gameRepo.js';
+import {
+  hasOpenSession,
+  loadSessionByThread,
+  SavedScoresMismatch,
+  type StoredSession,
+} from '../lib/gameRepo.js';
 import { withThreadLock } from '../lib/threadLock.js';
 import { parseIntroIds, partitionRoom } from '../game/introTimer.js';
-import { buildVotingRows, parseVoteButtonId } from './votingView.js';
+import { buildVotingRows, isVoteButton, parseVoteButtonId, type VoteRound } from './votingView.js';
 
 /** In-flight state per thread. The database is the record; this is a cache in
  * front of it so a vote does not re-read the whole session. On a restart this
@@ -52,12 +59,28 @@ export async function openGame(
 }
 
 /** Posts the open level with its vote buttons, under an optional first line. */
-export function votingMessage(state: GameState, lead = '') {
+export function votingMessage(sessionId: string, state: GameState, lead = '') {
+  const round = { threadId: state.threadId, sessionId, level: state.currentLevel };
   return {
     content: lead + votingPrompt(state, awaitingVoters(state).length),
-    components: buildVotingRows(state.threadId, activeCandidates(state), state.asyncEntrantIds),
+    components: buildVotingRows(round, activeCandidates(state), state.asyncEntrantIds),
   };
 }
+
+export const FINISH_PENDING =
+  'Every level is decided, but the result is not fully saved. The host or an admin can run ' +
+  '/fractal end to finish saving it.';
+
+export function mismatchMessage(err: SavedScoresMismatch): string {
+  return (
+    'Stopped. Respect is already saved for this fractal and the saved scores do not match. ' +
+    `Nothing was changed. Someone has to compare them by hand. ${err.message}.`
+  );
+}
+
+const OLD_BUTTON =
+  'That button is from an earlier level or game, so your vote was not counted. ' +
+  'Use the newest buttons in the thread.';
 
 export function resultsMessage(ranking: RankedMember[]): string {
   const lines = ranking.map(
@@ -106,10 +129,13 @@ export function votingPrompt(state: GameState, awaiting: number): string {
     asyncCount > 0
       ? ` ${asyncCount} async ${asyncCount === 1 ? 'entrant is' : 'entrants are'} ranked but do not vote.`
       : '';
+  const rule =
+    getVoteRule() === 'half_first'
+      ? `The first to reach ${votesNeeded(state)} of ${voterCount} votes takes this level.`
+      : `The round resolves once all ${voterCount} present have voted and someone has a majority.`;
   return (
     `Level ${state.currentLevel}. Pick who contributed most.\n` +
-    `The round resolves once all ${voterCount} present have voted ` +
-    `and someone has a majority. ${awaiting} still to vote.${asyncNote}`
+    `${rule} ${awaiting} still to vote.${asyncNote}`
   );
 }
 
@@ -202,7 +228,7 @@ async function handleStart(
           : '') +
         `${started.votesNeeded} votes to take a level.`,
     );
-    await channel.send(votingMessage(started.state));
+    await channel.send(votingMessage(started.sessionId, started.state));
   } catch (err) {
     // A failed write must be visible, not swallowed. This message existing at
     // all is the difference between this bot and the one that lost five months.
@@ -260,25 +286,28 @@ async function handleStartSplit(
         await thread.members.add(p.discordId);
       }
 
-      const started = await startFractal(
-        {
-          threadId: thread.id,
-          guildId: interaction.guildId ?? '',
+      // The new thread has its own queue: a command there must not read a game
+      // that is only half written.
+      await withThreadLock(thread.id, async () => {
+        const started = await startFractal(
+          {
+            threadId: thread.id,
+            guildId: interaction.guildId ?? '',
+            facilitatorDiscordId: interaction.user.id,
+            name: group.threadName,
+            meetingNumber,
+            groupNumber: group.groupNumber,
+            participants: group.participants,
+          },
+          { supabase },
+        );
+        live.set(thread.id, {
+          sessionId: started.sessionId,
+          state: started.state,
           facilitatorDiscordId: interaction.user.id,
-          name: group.threadName,
-          meetingNumber,
-          groupNumber: group.groupNumber,
-          participants: group.participants,
-        },
-        { supabase },
-      );
-      live.set(thread.id, {
-        sessionId: started.sessionId,
-        state: started.state,
-        facilitatorDiscordId: interaction.user.id,
+        });
+        await thread.send(votingMessage(started.sessionId, started.state));
       });
-
-      await thread.send(votingMessage(started.state));
 
       outcomes.push({
         groupNumber: group.groupNumber,
@@ -305,7 +334,7 @@ async function handleStartSplit(
 
 async function handleVote(
   interaction: ButtonInteraction,
-  parsed: { threadId: string; candidateDiscordId: string },
+  parsed: VoteRound & { candidateDiscordId: string },
   supabase: SupabaseClient,
 ): Promise<void> {
   let entry: StoredSession | null;
@@ -323,6 +352,16 @@ async function handleVote(
       content: 'That fractal is not open. Ask the facilitator to run /start.',
       flags: MessageFlags.Ephemeral,
     });
+    return;
+  }
+
+  const refusal = isFinishPending(entry.state)
+    ? FINISH_PENDING
+    : parsed.sessionId !== entry.sessionId || parsed.level !== entry.state.currentLevel
+      ? OLD_BUTTON
+      : null;
+  if (refusal) {
+    await interaction.followUp({ content: refusal, flags: MessageFlags.Ephemeral });
     return;
   }
 
@@ -365,7 +404,7 @@ async function handleVote(
         ? ` (${out.awaitingVoters.length} still to vote)`
         : out.roundWinnerId
           ? ''
-          : ' (everyone has voted, no majority yet - keep talking)';
+          : ' (everyone has voted, nobody has enough votes yet - keep talking)';
     await interaction.followUp({
       content:
         (out.previousCandidateId
@@ -384,6 +423,7 @@ async function handleVote(
     if (out.roundWinnerId) {
       await channel.send(
         votingMessage(
+          entry.sessionId,
           out.state,
           `Level ${out.state.currentLevel + 1}: <@${out.roundWinnerId}>.\n\n`,
         ),
@@ -392,8 +432,18 @@ async function handleVote(
   } catch (err) {
     // Only the message failed. Saying the vote was lost would be untrue.
     if (recorded) throw err;
+    // Part of it may be stored. Forget the copy in memory, so whatever happens
+    // next starts from what the database really holds.
+    live.delete(parsed.threadId);
+    if (err instanceof SavedScoresMismatch) {
+      const host = entry.facilitatorDiscordId ? `<@${entry.facilitatorDiscordId}> ` : '';
+      await interaction.followUp({ content: host + mismatchMessage(err) });
+      return;
+    }
     await interaction.followUp({
-      content: `Your vote was NOT recorded and the round has not advanced. ${String(err)}`,
+      content:
+        'Your vote did not save properly. Press your button again. If that does not work, ' +
+        `the host can run /fractal status. ${String(err)}`,
     });
   }
 }
@@ -410,11 +460,15 @@ export function registerGameCommands(client: Client, supabase: SupabaseClient): 
         return;
       }
       if (interaction.isButton()) {
+        if (!isVoteButton(interaction.customId)) return;
         const vote = parseVoteButtonId(interaction.customId);
-        if (!vote) return;
         // Discord drops a click that is not answered within 3 seconds, and a
         // queued vote can wait longer than that. Answer first, then queue.
         await interaction.deferUpdate();
+        if (!vote) {
+          await interaction.followUp({ content: OLD_BUTTON, flags: MessageFlags.Ephemeral });
+          return;
+        }
         await withThreadLock(vote.threadId, () => handleVote(interaction, vote, supabase));
       }
     } catch (err) {

@@ -137,6 +137,19 @@ describe('removePerson', () => {
   });
 });
 
+describe('the half_first vote log', () => {
+  it('drops a removed person, and the locked log holds only votes that counted', () => {
+    let state = vote(room(5), 'half_first', ['p5', 'p1'], ['p1', 'p5'], ['p2', 'p1']);
+    state = removePerson(state, 'p5').state;
+    expect(state.voteLog?.map((e) => [e.index, e.voterDiscordId])).toEqual([[1, 'p2']]);
+    const out = castVote(state, 'p3', 'p1', { rule: 'half_first' });
+    expect(out.roundVoteLog?.map((e) => [e.index, e.voterDiscordId])).toEqual([
+      [1, 'p2'],
+      [2, 'p3'],
+    ]);
+  });
+});
+
 describe('addPerson', () => {
   it('refuses a duplicate, an intro duplicate and a seventh ranked person', () => {
     expect(addPerson(room(3), person('p1'), false).refused).toBe('already_in_group');
