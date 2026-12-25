@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { startSession, type Participant } from '../game/session.js';
 import { registerGameCommands, startCommand, votingPrompt } from './gameCommands.js';
 import { fakeDiscord } from './testing/fakeDiscord.js';
@@ -71,6 +71,23 @@ describe('votingPrompt', () => {
     const prompt = votingPrompt(state, 3);
 
     expect(prompt).toContain('2 async entrants are ranked but do not vote.');
+  });
+
+  it('says what the active vote rule really does', () => {
+    const state = startSession({
+      threadId: 't1',
+      meetingNumber: 1,
+      groupNumber: '1',
+      participants: ['v1', 'v2', 'v3', 'v4', 'v5', 'v6'].map(participant),
+    });
+    expect(votingPrompt(state, 6)).toContain('once all 6 present have voted');
+    vi.stubEnv('VOTE_RULE', 'half_first');
+    try {
+      expect(votingPrompt(state, 6)).toContain('first to reach 3 of 6 votes');
+      expect(votingPrompt(state, 6)).not.toContain('majority');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('renders the awaiting count as given', () => {
@@ -356,7 +373,7 @@ describe('handleVote via registerGameCommands', () => {
       discord.dispatch(
         client,
         discord.makeButtonInteraction({
-          customId: `fractal_vote:thread-vote:${candidateId}`,
+          customId: discord.voteId('thread-vote', candidateId),
           userId: voterId,
           channel: thread,
         }),
@@ -366,7 +383,7 @@ describe('handleVote via registerGameCommands', () => {
     // round open until everyone has spoken, majority or not.
     await vote('v1', 'v3');
     await vote('v2', 'v3');
-    expect(discord.calls.filter((c) => c.type === 'reply')).toHaveLength(2);
+    expect(discord.calls.filter((c) => c.type === 'followUp')).toHaveLength(2);
     expect(
       discord.calls.filter((c) => c.type === 'send' && c.threadId === 'thread-vote'),
     ).toHaveLength(1); // still just the /start prompt - no round has resolved
@@ -375,7 +392,7 @@ describe('handleVote via registerGameCommands', () => {
     // a strict majority - so the round advances.
     await vote('v3', 'v1');
 
-    const replies = discord.calls.filter((c) => c.type === 'reply');
+    const replies = discord.calls.filter((c) => c.type === 'followUp');
     expect(replies).toHaveLength(3);
     const lastReplyContent = (replies[2].payload as { content: string }).content;
     expect(lastReplyContent).toBe('<@v3> voted for <@v1>');
@@ -430,7 +447,7 @@ describe('/start with intro-only people (ORD-1895)', () => {
     await discord.dispatch(
       client,
       discord.makeButtonInteraction({
-        customId: 'fractal_vote:thread-intro:p1',
+        customId: discord.voteId('thread-intro', 'p1'),
         userId: '100000000000000001',
         channel: thread,
       }),

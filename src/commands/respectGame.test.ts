@@ -16,7 +16,7 @@ describe('startFractal', () => {
   it('persists before returning, so a caller never has state the database lacks', async () => {
     const spy = vi
       .spyOn(repo, 'createSession')
-      .mockResolvedValue({ sessionId: 'sess-1', state: freshState() });
+      .mockResolvedValue({ sessionId: 'sess-1', state: freshState(), facilitatorDiscordId: 'u1' });
     const out = await startFractal(
       {
         threadId: 't',
@@ -95,6 +95,7 @@ describe('castFractalVote', () => {
     vi.spyOn(repo, 'recordVote').mockResolvedValue(undefined);
     vi.spyOn(repo, 'resolveRound').mockResolvedValue(undefined);
     const complete = vi.spyOn(repo, 'completeSession').mockResolvedValue(undefined);
+    vi.spyOn(repo, 'scoresAreSaved').mockResolvedValue(false);
 
     let out = await castFractalVote(
       { sessionId: 'sess-1', state: freshState(), voterDiscordId: 'u1', candidateDiscordId: 'u2' },

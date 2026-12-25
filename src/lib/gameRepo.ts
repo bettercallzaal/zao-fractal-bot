@@ -17,12 +17,18 @@
 
 import { MAX_GROUP_MEMBERS } from '@fractalbot/shared';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { GameState, RankedMember } from '../game/session.js';
+import type { GameState, Participant, RankedMember } from '../game/session.js';
 
 export interface StoredSession {
   sessionId: string;
   state: GameState;
+  /** Who hosts this game. Null after the host was removed. */
+  facilitatorDiscordId: string | null;
 }
+
+/** Tag in discord_roster.sources for a person the host took out. The row stays,
+ * so the record still shows they were there. */
+const REMOVED = 'removed';
 
 export async function createSession(
   sb: SupabaseClient,
@@ -90,7 +96,19 @@ export async function createSession(
     if (intro.error) throw new Error(`createSession (intro roster): ${intro.error.message}`);
   }
 
-  return { sessionId, state };
+  return { sessionId, state, facilitatorDiscordId: args.facilitatorDiscordId };
+}
+
+/** Whether a game is still running in this thread, paused included. Migration
+ * 0007 only stops a second ACTIVE row, so /start has to ask. */
+export async function hasOpenSession(sb: SupabaseClient, threadId: string): Promise<boolean> {
+  const { data, error } = await sb
+    .from('fractal_sessions')
+    .select('id')
+    .eq('thread_id', threadId)
+    .in('status', ['active', 'paused']);
+  if (error) throw new Error(`hasOpenSession: ${error.message}`);
+  return ((data ?? []) as unknown[]).length > 0;
 }
 
 /** Full rehydration: session, participants, level winners and the votes of the
@@ -102,8 +120,10 @@ export async function loadSessionByThread(
 ): Promise<StoredSession | null> {
   const session = await sb
     .from('fractal_sessions')
-    .select('id, meeting_number, group_number, thread_id, status')
+    .select('id, meeting_number, group_number, thread_id, status, facilitator_discord_id')
     .eq('thread_id', threadId)
+    // A thread can hold a finished game and a new one. Only one can be open.
+    .in('status', ['active', 'paused'])
     .maybeSingle();
   if (session.error) throw new Error(`loadSessionByThread: ${session.error.message}`);
   if (!session.data) return null;
@@ -113,6 +133,7 @@ export async function loadSessionByThread(
     group_number: string | null;
     thread_id: string;
     status: GameState['status'];
+    facilitator_discord_id?: string | null;
   };
 
   const roster = await sb
@@ -145,7 +166,8 @@ export async function loadSessionByThread(
     const cast = await sb
       .from('discord_fractal_votes')
       .select('voter_discord_id, candidate_discord_id')
-      .eq('round_id', open.id);
+      .eq('round_id', open.id)
+      .order('cast_at', { ascending: true });
     if (cast.error) throw new Error(`loadSessionByThread (votes): ${cast.error.message}`);
     votes = Object.fromEntries(
       ((cast.data ?? []) as { voter_discord_id: string; candidate_discord_id: string }[]).map(
@@ -175,8 +197,16 @@ export async function loadSessionByThread(
     is_async: boolean | null | undefined;
     sources?: string[] | null;
   }[];
+  const winnerIds = new Set(winners.map((w) => w.discordId));
+  const isRemovedRow = (r: { sources?: string[] | null }) => (r.sources ?? []).includes(REMOVED);
+  const leftIds = allRosterRows
+    .filter((r) => isRemovedRow(r) && winnerIds.has(r.discord_id))
+    .map((r) => r.discord_id);
   const isIntroRow = (r: { sources?: string[] | null }) => (r.sources ?? []).includes('intro');
-  const rosterRows = allRosterRows.filter((r) => !isIntroRow(r));
+  // A removed person is gone, unless they hold a level: then they stay ranked.
+  const rosterRows = allRosterRows.filter(
+    (r) => !isIntroRow(r) && (!isRemovedRow(r) || winnerIds.has(r.discord_id)),
+  );
   const introVoters = allRosterRows
     .filter((r) => isIntroRow(r) && !!r.discord_id)
     .map((r) => ({
@@ -229,8 +259,28 @@ export async function loadSessionByThread(
     }
   }
 
+  // If the bot died between taking a person out and clearing the votes, the
+  // leftovers must not count, or the voters behind them would never be asked.
+  const silent = new Set([...asyncEntrantIds, ...leftIds]);
+  const canVote = new Set(
+    [...participants, ...introVoters].map((p) => p.discordId).filter((id) => !silent.has(id)),
+  );
+  votes = Object.fromEntries(
+    Object.entries(votes).filter(
+      ([voter, candidate]) =>
+        canVote.has(voter) && participantIds.has(candidate) && !winnerIds.has(candidate),
+    ),
+  );
+
   return {
     sessionId: row.id,
+    // A removed host has no rights here, even if the bot died before the
+    // session row said so.
+    facilitatorDiscordId: allRosterRows.some(
+      (r) => isRemovedRow(r) && r.discord_id === row.facilitator_discord_id,
+    )
+      ? null
+      : (row.facilitator_discord_id ?? null),
     state: {
       threadId: row.thread_id,
       meetingNumber: row.meeting_number ?? 0,
@@ -240,6 +290,7 @@ export async function loadSessionByThread(
       participants,
       asyncEntrantIds,
       ...(introVoters.length > 0 ? { introVoters } : {}),
+      ...(leftIds.length > 0 ? { leftIds } : {}),
       winners,
       votes,
     },
@@ -259,15 +310,11 @@ export async function recordVote(
     candidateDiscordId: string;
   },
 ): Promise<void> {
-  const round = await sb
-    .from('discord_fractal_rounds')
-    .upsert(
-      { session_id: args.sessionId, level: args.level, votes_needed: args.votesNeeded },
-      { onConflict: 'session_id,level' },
-    );
-  if (round.error) throw new Error(`recordVote (round): ${round.error.message}`);
-
+  await openRound(sb, args);
   const roundId = await roundIdFor(sb, args.sessionId, args.level);
+  if (!roundId) {
+    throw new Error(`recordVote: no round row for session ${args.sessionId} level ${args.level}`);
+  }
 
   const vote = await sb.from('discord_fractal_votes').upsert(
     {
@@ -281,7 +328,25 @@ export async function recordVote(
   if (vote.error) throw new Error(`recordVote (vote): ${vote.error.message}`);
 }
 
-async function roundIdFor(sb: SupabaseClient, sessionId: string, level: number): Promise<string> {
+/** Creates the row for a level, or updates the votes it needs. */
+export async function openRound(
+  sb: SupabaseClient,
+  args: { sessionId: string; level: number; votesNeeded: number },
+): Promise<void> {
+  const { error } = await sb
+    .from('discord_fractal_rounds')
+    .upsert(
+      { session_id: args.sessionId, level: args.level, votes_needed: args.votesNeeded },
+      { onConflict: 'session_id,level' },
+    );
+  if (error) throw new Error(`openRound: ${error.message}`);
+}
+
+async function roundIdFor(
+  sb: SupabaseClient,
+  sessionId: string,
+  level: number,
+): Promise<string | null> {
   const { data, error } = await sb
     .from('discord_fractal_rounds')
     .select('id')
@@ -289,9 +354,92 @@ async function roundIdFor(sb: SupabaseClient, sessionId: string, level: number):
     .eq('level', level)
     .maybeSingle();
   if (error) throw new Error(`roundIdFor: ${error.message}`);
-  const id = (data as { id?: string } | null)?.id;
-  if (!id) throw new Error(`roundIdFor: no round row for session ${sessionId} level ${level}`);
-  return id;
+  return (data as { id?: string } | null)?.id ?? null;
+}
+
+/** Deletes votes from one round: all of them, or only those cast by or for one
+ * person. No round row yet means no votes yet. */
+export async function clearVotes(
+  sb: SupabaseClient,
+  args: { sessionId: string; level: number; discordId?: string },
+): Promise<void> {
+  const roundId = await roundIdFor(sb, args.sessionId, args.level);
+  if (!roundId) return;
+  const columns = args.discordId ? ['voter_discord_id', 'candidate_discord_id'] : [null];
+  for (const column of columns) {
+    const all = sb.from('discord_fractal_votes').delete().eq('round_id', roundId);
+    const { error } = await (column ? all.eq(column, args.discordId) : all);
+    if (error) throw new Error(`clearVotes: ${error.message}`);
+  }
+}
+
+/** Changes the session row, and fails if there was no row to change. */
+export async function updateSession(
+  sb: SupabaseClient,
+  sessionId: string,
+  patch: {
+    status?: GameState['status'];
+    facilitator_discord_id?: string | null;
+    participant_count?: number;
+    completed_at?: string;
+    discord_thread_id?: null;
+    notes?: string;
+  },
+): Promise<void> {
+  const { data, error } = await sb
+    .from('fractal_sessions')
+    .update(patch)
+    .eq('id', sessionId)
+    .select('id');
+  if (error) throw new Error(`updateSession: ${error.message}`);
+  if (((data ?? []) as unknown[]).length === 0) {
+    throw new Error(`updateSession: no session row ${sessionId}`);
+  }
+}
+
+/** Marks a person as taken out. */
+export async function markRemoved(
+  sb: SupabaseClient,
+  args: { sessionId: string; discordId: string },
+): Promise<void> {
+  const { data, error } = await sb
+    .from('discord_roster')
+    .update({ sources: [REMOVED] })
+    .eq('session_id', args.sessionId)
+    .eq('discord_id', args.discordId)
+    .select('id');
+  if (error) throw new Error(`markRemoved: ${error.message}`);
+  if (((data ?? []) as unknown[]).length === 0) {
+    throw new Error(`markRemoved: ${args.discordId} has no roster row in ${args.sessionId}`);
+  }
+}
+
+/** Puts a person on the roster mid-game. Someone who was there before gets
+ * their old row back rather than a second one. */
+export async function saveLatePerson(
+  sb: SupabaseClient,
+  args: { sessionId: string; person: Participant; introOnly: boolean },
+): Promise<void> {
+  const role = { sources: [args.introOnly ? 'intro' : 'thread'], is_async: false };
+  const back = await sb
+    .from('discord_roster')
+    .update(role)
+    .eq('session_id', args.sessionId)
+    .eq('discord_id', args.person.discordId)
+    .select('id');
+  if (back.error) throw new Error(`saveLatePerson: ${back.error.message}`);
+  if (((back.data ?? []) as unknown[]).length > 0) return;
+
+  const { error } = await sb.from('discord_roster').insert({
+    session_id: args.sessionId,
+    discord_id: args.person.discordId,
+    display_name: args.person.displayName,
+    wallet_address: args.person.wallet,
+    confidence: 'manual',
+    captured_at: new Date().toISOString(),
+    ...role,
+  });
+  if (error) throw new Error(`saveLatePerson: ${error.message}`);
 }
 
 export async function resolveRound(
@@ -306,23 +454,73 @@ export async function resolveRound(
   if (error) throw new Error(`resolveRound: ${error.message}`);
 }
 
+/** Saved Respect that says something else than the votes do. Nobody can tell
+ * from here which is right, so nothing is written. */
+export class SavedScoresMismatch extends Error {}
+
+/** Whether this exact ranking is already stored. Throws SavedScoresMismatch if
+ * something else is. */
+export async function scoresAreSaved(
+  sb: SupabaseClient,
+  args: { sessionId: string; ranking: RankedMember[] },
+): Promise<boolean> {
+  const { data, error } = await sb
+    .from('fractal_scores')
+    .select('discord_id, rank, level, score, respect_points')
+    .eq('session_id', args.sessionId);
+  if (error) throw new Error(`scoresAreSaved: ${error.message}`);
+  const saved = (data ?? []) as {
+    discord_id: string | null;
+    rank: number;
+    level: number | null;
+    score: number | string;
+    respect_points: number | string | null;
+  }[];
+  if (saved.length === 0) return false;
+
+  const key = (...parts: unknown[]) => parts.join('/');
+  const have = saved
+    .map((r) =>
+      key(r.discord_id, Number(r.rank), Number(r.level), Number(r.score), Number(r.respect_points)),
+    )
+    .sort();
+  const want = args.ranking
+    .map((r) => key(r.discordId, r.rank, r.level, r.respectPoints, r.respectPoints))
+    .sort();
+  if (have.join() !== want.join()) {
+    throw new SavedScoresMismatch(
+      `The Respect already saved for session ${args.sessionId} does not match its votes`,
+    );
+  }
+  return true;
+}
+
+export async function hasScores(sb: SupabaseClient, sessionId: string): Promise<boolean> {
+  const { data, error } = await sb.from('fractal_scores').select('id').eq('session_id', sessionId);
+  if (error) throw new Error(`hasScores: ${error.message}`);
+  return ((data ?? []) as unknown[]).length > 0;
+}
+
 export async function completeSession(
   sb: SupabaseClient,
   args: { sessionId: string; ranking: RankedMember[] },
 ): Promise<void> {
-  const scores = await sb.from('fractal_scores').insert(
-    args.ranking.map((r) => ({
-      session_id: args.sessionId,
-      member_name: r.displayName,
-      wallet_address: r.wallet,
-      discord_id: r.discordId,
-      rank: r.rank,
-      level: r.level,
-      score: r.respectPoints,
-      respect_points: r.respectPoints,
-    })),
-  );
-  if (scores.error) throw new Error(`completeSession (scores): ${scores.error.message}`);
+  // A retry after the second write below failed must not pay everyone twice.
+  if (!(await scoresAreSaved(sb, args))) {
+    const scores = await sb.from('fractal_scores').insert(
+      args.ranking.map((r) => ({
+        session_id: args.sessionId,
+        member_name: r.displayName,
+        wallet_address: r.wallet,
+        discord_id: r.discordId,
+        rank: r.rank,
+        level: r.level,
+        score: r.respectPoints,
+        respect_points: r.respectPoints,
+      })),
+    );
+    if (scores.error) throw new Error(`completeSession (scores): ${scores.error.message}`);
+  }
 
   const session = await sb
     .from('fractal_sessions')
