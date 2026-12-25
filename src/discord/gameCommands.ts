@@ -15,10 +15,17 @@ import {
 } from 'discord.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { MAX_GROUP_MEMBERS } from '@fractalbot/shared';
-import { activeCandidates, voters, type GameState, type Participant } from '../game/session.js';
+import {
+  activeCandidates,
+  awaitingVoters,
+  voters,
+  type GameState,
+  type Participant,
+  type RankedMember,
+} from '../game/session.js';
 import { formatSplitSummary, needsSplit, planSplitGroups, type GroupOutcome } from '../game/split.js';
 import { castFractalVote, startFractal } from '../commands/respectGame.js';
-import { loadSessionByThread } from '../lib/gameRepo.js';
+import { hasOpenSession, loadSessionByThread, type StoredSession } from '../lib/gameRepo.js';
 import { withThreadLock } from '../lib/threadLock.js';
 import { parseIntroIds, partitionRoom } from '../game/introTimer.js';
 import { buildVotingRows, parseVoteButtonId } from './votingView.js';
@@ -27,7 +34,40 @@ import { buildVotingRows, parseVoteButtonId } from './votingView.js';
  * front of it so a vote does not re-read the whole session. On a restart this
  * map is empty and the thread is rehydrated from gameRepo. Read and write it
  * only inside withThreadLock for that thread. */
-const live = new Map<string, { sessionId: string; state: GameState }>();
+export const live = new Map<string, StoredSession>();
+
+/** The open game in a thread, active or paused, or null. After a restart it
+ * comes back from the database: spec section 2, moved into Phase 1 by Zaal on
+ * 2026-09-01 because a crash during a live call should not cost the round. */
+export async function openGame(
+  supabase: SupabaseClient,
+  threadId: string,
+): Promise<StoredSession | null> {
+  const cached = live.get(threadId);
+  if (cached) return cached;
+  const restored = await loadSessionByThread(supabase, threadId);
+  if (!restored || restored.state.status === 'completed') return null;
+  live.set(threadId, restored);
+  return restored;
+}
+
+/** Posts the open level with its vote buttons, under an optional first line. */
+export function votingMessage(state: GameState, lead = '') {
+  return {
+    content: lead + votingPrompt(state, awaitingVoters(state).length),
+    components: buildVotingRows(state.threadId, activeCandidates(state), state.asyncEntrantIds),
+  };
+}
+
+export function resultsMessage(ranking: RankedMember[]): string {
+  const lines = ranking.map(
+    (r) => `${r.rank}. <@${r.discordId}> - Level ${r.level}, ${r.respectPoints} Respect`,
+  );
+  return (
+    `Fractal complete and recorded.\n${lines.join('\n')}\n\n` +
+    'Onchain submission lands in a later release. Results are saved.'
+  );
+}
 
 export const startCommand = new SlashCommandBuilder()
   .setName('start')
@@ -87,6 +127,21 @@ async function handleStart(
     return;
   }
 
+  // Checked here and not only by migration 0007, whose index does not count a
+  // paused game.
+  try {
+    if (await hasOpenSession(supabase, channel.id)) {
+      await interaction.editReply(
+        'A fractal is already open in this thread. Its host or an admin can see it with ' +
+          '/fractal status, or close it with /fractal end. Nothing was started.',
+      );
+      return;
+    }
+  } catch (err) {
+    await interaction.editReply(`Could not start the fractal - nothing was recorded. ${String(err)}`);
+    return;
+  }
+
   // Phase 1 takes the roster from who is in the thread. Voice-based capture
   // is Phase 4 - see the spec's delivery order. Group splitting (7+ people)
   // is handled below by handleStartSplit.
@@ -134,7 +189,11 @@ async function handleStart(
       },
       { supabase },
     );
-    live.set(channel.id, { sessionId: started.sessionId, state: started.state });
+    live.set(channel.id, {
+      sessionId: started.sessionId,
+      state: started.state,
+      facilitatorDiscordId: interaction.user.id,
+    });
 
     await interaction.editReply(
       `Fractal ${meetingNumber}, group ${groupNumber}. ${participants.length} members, ` +
@@ -143,14 +202,7 @@ async function handleStart(
           : '') +
         `${started.votesNeeded} votes to take a level.`,
     );
-    await channel.send({
-      content: votingPrompt(started.state, voters(started.state).length),
-      components: buildVotingRows(
-        channel.id,
-        activeCandidates(started.state),
-        started.state.asyncEntrantIds,
-      ),
-    });
+    await channel.send(votingMessage(started.state));
   } catch (err) {
     // A failed write must be visible, not swallowed. This message existing at
     // all is the difference between this bot and the one that lost five months.
@@ -220,16 +272,13 @@ async function handleStartSplit(
         },
         { supabase },
       );
-      live.set(thread.id, { sessionId: started.sessionId, state: started.state });
-
-      await thread.send({
-        content: votingPrompt(started.state, voters(started.state).length),
-        components: buildVotingRows(
-          thread.id,
-          activeCandidates(started.state),
-          started.state.asyncEntrantIds,
-        ),
+      live.set(thread.id, {
+        sessionId: started.sessionId,
+        state: started.state,
+        facilitatorDiscordId: interaction.user.id,
       });
+
+      await thread.send(votingMessage(started.state));
 
       outcomes.push({
         groupNumber: group.groupNumber,
@@ -259,29 +308,22 @@ async function handleVote(
   parsed: { threadId: string; candidateDiscordId: string },
   supabase: SupabaseClient,
 ): Promise<void> {
-  let entry = live.get(parsed.threadId);
+  let entry: StoredSession | null;
+  try {
+    entry = await openGame(supabase, parsed.threadId);
+  } catch (err) {
+    await interaction.followUp({
+      content: `Could not reload that fractal, so your vote was NOT recorded. ${String(err)}`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
   if (!entry) {
-    // Restart recovery. The database is the record, so a fractal survives the
-    // process dying mid-round - spec section 2, moved into Phase 1 by Zaal on
-    // 2026-09-01 because a crash during a live call should not cost the round.
-    try {
-      const restored = await loadSessionByThread(supabase, parsed.threadId);
-      if (!restored || restored.state.status !== 'active') {
-        await interaction.followUp({
-          content: 'That fractal is not open. Ask the facilitator to run /start.',
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-      entry = { sessionId: restored.sessionId, state: restored.state };
-      live.set(parsed.threadId, entry);
-    } catch (err) {
-      await interaction.followUp({
-        content: `Could not reload that fractal, so your vote was NOT recorded. ${String(err)}`,
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
+    await interaction.followUp({
+      content: 'That fractal is not open. Ask the facilitator to run /start.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
   }
 
   let recorded = false;
@@ -301,15 +343,17 @@ async function handleVote(
         out.reason === 'not_participant'
           ? 'You are not in this group.'
           : out.reason === 'not_candidate'
-            ? 'That member already has a level.'
-            : 'Voting is not open.';
+            ? 'That member is not up for this level. They already have one, or they left the group.'
+            : entry.state.status === 'paused'
+              ? 'This fractal is paused, so your vote was not counted. Vote again once it resumes.'
+              : 'Voting is not open.';
       await interaction.followUp({ content: why, flags: MessageFlags.Ephemeral });
       return;
     }
 
     recorded = true;
     if (out.sessionComplete) live.delete(parsed.threadId);
-    else live.set(parsed.threadId, { sessionId: entry.sessionId, state: out.state });
+    else live.set(parsed.threadId, { ...entry, state: out.state });
 
     // Votes are public. Spec section 7: two years of the game have run this
     // way and the fractal's premise is peers openly accounting for
@@ -333,27 +377,17 @@ async function handleVote(
     if (!channel?.isSendable()) return;
 
     if (out.sessionComplete && out.ranking) {
-      const lines = out.ranking.map(
-        (r) => `${r.rank}. <@${r.discordId}> - Level ${r.level}, ${r.respectPoints} Respect`,
-      );
-      await channel.send(
-        `Fractal complete and recorded.\n${lines.join('\n')}\n\n` +
-          'Onchain submission lands in a later release. Results are saved.',
-      );
+      await channel.send(resultsMessage(out.ranking));
       return;
     }
 
     if (out.roundWinnerId) {
-      await channel.send({
-        content:
-          `Level ${out.state.currentLevel + 1}: <@${out.roundWinnerId}>.\n\n` +
-          votingPrompt(out.state, voters(out.state).length),
-        components: buildVotingRows(
-          parsed.threadId,
-          activeCandidates(out.state),
-          out.state.asyncEntrantIds,
+      await channel.send(
+        votingMessage(
+          out.state,
+          `Level ${out.state.currentLevel + 1}: <@${out.roundWinnerId}>.\n\n`,
         ),
-      });
+      );
     }
   } catch (err) {
     // Only the message failed. Saying the vote was lost would be untrue.

@@ -158,7 +158,8 @@ describe('completeSession', () => {
         { discordId: 'u2', displayName: 'Two', wallet: null, level: 5, rank: 2, respectPoints: 68 },
       ],
     });
-    const scores = sb.calls.find((c) => c.table === 'fractal_scores')?.payload as Record<
+    const scores = sb.calls.find((c) => c.table === 'fractal_scores' && c.op === 'insert')
+      ?.payload as Record<
       string,
       unknown
     >[];

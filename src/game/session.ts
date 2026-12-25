@@ -61,8 +61,14 @@ export interface GameState {
    * a submission or award. Optional so older persisted/literal states stay
    * valid; read it through introVoters(). */
   introVoters?: Participant[];
+  /** People taken out by the host after they had already won a level. The room
+   * decided that level, so they stay in `participants` and keep it, but they no
+   * longer vote and no round waits for them. */
+  leftIds?: string[];
   winners: LevelWinner[];
-  /** voterDiscordId -> candidateDiscordId, current round only. */
+  /** voterDiscordId -> candidateDiscordId, current round only. Key order is the
+   * order the votes were cast (a changed vote moves to the end); settleRound
+   * reads it to tell who reached half first. */
   votes: Record<string, string>;
   /** half_first only: ordered votes of the current round. In memory, cleared
    * when the rank locks; the locked round's log is on the VoteOutcome. */
@@ -168,9 +174,9 @@ export function startSession(input: {
 /** Present in the room. The only people whose votes count and the only people
  * a round waits for. */
 export function voters(state: GameState): Participant[] {
-  const isAsync = new Set(state.asyncEntrantIds);
+  const silent = new Set([...state.asyncEntrantIds, ...(state.leftIds ?? [])]);
   return [
-    ...state.participants.filter((p) => !isAsync.has(p.discordId)),
+    ...state.participants.filter((p) => !silent.has(p.discordId)),
     ...introVoters(state),
   ];
 }
@@ -231,7 +237,8 @@ export function castVote(
   }
 
   const previousCandidateId = state.votes[voterId] ?? null;
-  const votes = { ...state.votes, [voterId]: candidateId };
+  const { [voterId]: _replaced, ...others } = state.votes;
+  const votes = { ...others, [voterId]: candidateId };
   const voted: GameState = { ...state, votes };
 
   if (rule === 'half_first') {
@@ -277,22 +284,33 @@ export function castVote(
     };
   }
 
+  return {
+    ...lockRank(state, winnerId),
+    accepted: true,
+    previousCandidateId,
+    awaitingVoters: [],
+  };
+}
+
+/** Gives the open level to `winnerId` and moves to the next one, or ends the
+ * game when only one person is left without a level. */
+function lockRank(
+  state: GameState,
+  winnerId: string,
+): { state: GameState; roundWinnerId: string; sessionComplete: boolean } {
   const winners = [...state.winners, { level: state.currentLevel, discordId: winnerId }];
   const nextLevel = state.currentLevel - 1;
   const complete = state.participants.length - winners.length <= 1 || nextLevel < 1;
-
   return {
     state: {
       ...state,
       votes: {},
+      ...(state.voteLog ? { voteLog: [] } : {}),
       winners,
       currentLevel: nextLevel,
       status: complete ? 'completed' : state.status,
     },
-    accepted: true,
-    previousCandidateId,
     roundWinnerId: winnerId,
-    awaitingVoters: [],
     sessionComplete: complete,
   };
 }
@@ -335,25 +353,119 @@ function castHalfFirst(
     };
   }
 
-  const winners = [...state.winners, { level: state.currentLevel, discordId: candidateId }];
-  const nextLevel = state.currentLevel - 1;
-  const complete = state.participants.length - winners.length <= 1 || nextLevel < 1;
   return {
-    state: {
-      ...state,
-      votes: {},
-      voteLog: [],
-      winners,
-      currentLevel: nextLevel,
-      status: complete ? 'completed' : state.status,
-    },
+    ...lockRank(state, candidateId),
     accepted: true,
     previousCandidateId,
-    roundWinnerId: candidateId,
     awaitingVoters: [],
-    sessionComplete: complete,
     roundVoteLog: log,
   };
+}
+
+export type RosterRefusal =
+  | 'already_in_group'
+  | 'group_full'
+  | 'not_in_group'
+  | 'too_few_people'
+  | 'too_few_voters';
+
+/** A person joining after the start. Ranked people compete for the levels that
+ * are still open; intro-only people vote and are not ranked. Someone who holds
+ * a level and left simply gets their vote back. */
+export function addPerson(
+  state: GameState,
+  person: Participant,
+  introOnly: boolean,
+): { state: GameState; refused?: RosterRefusal } {
+  const id = person.discordId;
+  if (state.leftIds?.includes(id)) {
+    return { state: { ...state, leftIds: state.leftIds.filter((x) => x !== id) } };
+  }
+  if ([...state.participants, ...introVoters(state)].some((p) => p.discordId === id)) {
+    return { state, refused: 'already_in_group' };
+  }
+  if (introOnly) return { state: { ...state, introVoters: [...introVoters(state), person] } };
+  // Same cap as startSession: RESPECT_POINTS has no seventh entry.
+  if (state.participants.length >= MAX_GROUP_MEMBERS) return { state, refused: 'group_full' };
+  return { state: { ...state, participants: [...state.participants, person] } };
+}
+
+/** Takes a person out. Their vote stops counting, and votes for them are
+ * dropped so those voters are asked again. Follow with settleRound: the round
+ * may have been waiting only for this person. */
+export function removePerson(
+  state: GameState,
+  id: string,
+): { state: GameState; refused?: RosterRefusal } {
+  const ranked = state.participants.some((p) => p.discordId === id);
+  const intro = introVoters(state).some((p) => p.discordId === id);
+  if ((!ranked && !intro) || state.leftIds?.includes(id)) return { state, refused: 'not_in_group' };
+
+  const holdsLevel = state.winners.some((w) => w.discordId === id);
+  const next: GameState = {
+    ...state,
+    participants: holdsLevel
+      ? state.participants
+      : state.participants.filter((p) => p.discordId !== id),
+    asyncEntrantIds: holdsLevel
+      ? state.asyncEntrantIds
+      : state.asyncEntrantIds.filter((x) => x !== id),
+    ...(intro ? { introVoters: introVoters(state).filter((p) => p.discordId !== id) } : {}),
+    ...(holdsLevel ? { leftIds: [...(state.leftIds ?? []), id] } : {}),
+    votes: Object.fromEntries(
+      Object.entries(state.votes).filter(([voter, candidate]) => voter !== id && candidate !== id),
+    ),
+  };
+
+  // The same floors startSession sets, so a host cannot remove their way into
+  // a game that could never have been started.
+  if (next.participants.length < MIN_GROUP_MEMBERS) return { state, refused: 'too_few_people' };
+  const count = voters(next).length;
+  if (count < 1 || (next.asyncEntrantIds.length > 0 && count < MIN_VOTERS)) {
+    return { state, refused: 'too_few_voters' };
+  }
+  return { state: next };
+}
+
+export interface SettleOutcome {
+  state: GameState;
+  roundWinnerId: string | null;
+  sessionComplete: boolean;
+  roundVoteLog?: VoteLogEntry[];
+}
+
+/** Re-reads the votes already cast against the room as it is now. castVote only
+ * looks when somebody votes, so without this a round that was waiting for one
+ * person would stay stuck after that person is removed. It decides nothing the
+ * votes do not already decide, and does nothing while paused. */
+export function settleRound(state: GameState, rule: VoteRule = getVoteRule()): SettleOutcome {
+  const open: SettleOutcome = { state, roundWinnerId: null, sessionComplete: false };
+  if (state.status !== 'active') return open;
+  if (activeCandidates(state).length <= 1) {
+    // One person left for the last place. Nothing to vote on; finalRanking
+    // places them, the same as at the end of any game.
+    return { ...open, state: { ...state, votes: {}, status: 'completed' }, sessionComplete: true };
+  }
+  if (rule === 'strict_majority' && awaitingVoters(state).length > 0) return open;
+
+  // Votes are replayed in the order they were cast. A strict majority has one
+  // possible winner. Under half_first a lower bar can leave two people on it,
+  // and the one who got there first takes the rank.
+  const needed = votesNeeded(state, rule);
+  const canVote = new Set(voters(state).map((p) => p.discordId));
+  const tally = new Map<string, number>();
+  for (const [voter, candidate] of Object.entries(state.votes)) {
+    if (!canVote.has(voter)) continue;
+    const count = (tally.get(candidate) ?? 0) + 1;
+    tally.set(candidate, count);
+    if (count < needed) continue;
+
+    return {
+      ...lockRank(state, candidate),
+      ...(state.voteLog?.length ? { roundVoteLog: state.voteLog } : {}),
+    };
+  }
+  return open;
 }
 
 /** Ranked highest level first, with the Respect each member earned. The one

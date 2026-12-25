@@ -53,6 +53,23 @@ npm test                # run the test suite
 npm run dev             # start the bot (requires DISCORD_TOKEN)
 ```
 
+## Fixing a running fractal
+
+`/fractal`, inside the thread, for that game's host or a server admin. Everyone else is refused.
+Every change is posted in the thread with the name of the person who made it.
+
+- `status`: who has voted, who has not, and the levels so far (only you see it).
+- `pause` and `resume`: no votes count while paused.
+- `reset_votes`: clears the votes for the current level.
+- `add`: someone who came late, ranked or intro-only.
+- `remove`: someone who left. Their vote stops counting and the votes needed are worked out again.
+  A level they already won stays theirs.
+- `host`: hands the game to someone else in the group.
+- `end`: closes the game with no Respect saved, so `/start` can run there again.
+
+If a command stops halfway, or everyone has voted and the level does not move, run `pause` then
+`resume`. That counts the votes again. No command can choose a winner.
+
 ## Subsystems and Architecture Status (Updated 2026-11-01)
 
 Following Zaal's binding architectural ruling on 2026-09-01, the bot is structured into two distinct subsystems:

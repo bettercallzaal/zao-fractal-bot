@@ -3,6 +3,7 @@ import { Client, Events, GatewayIntentBits } from 'discord.js';
 import { getSupabaseClient } from './lib/supabaseClient.js';
 import { subscribeToCommands } from './commands/subscribeToCommands.js';
 import { registerGameCommands, startCommand } from './discord/gameCommands.js';
+import { fractalCommand, registerHostCommands } from './discord/hostCommands.js';
 import { registerTimerCommand, timerCommand } from './discord/timerCommand.js';
 import { createHttpServer } from './http/server.js';
 import { startVoiceTracker } from './awareness/voiceTracker.js';
@@ -84,6 +85,7 @@ client.once(Events.ClientReady, (readyClient) => {
 
   // Respect Game core (Phase 1): /start plus in-thread vote buttons.
   registerGameCommands(readyClient, supabase);
+  registerHostCommands(readyClient, supabase);
   registerTimerCommand(readyClient);
 
   // Guild-scoped when DISCORD_GUILD_ID is set, global otherwise. Global
@@ -104,6 +106,9 @@ client.once(Events.ClientReady, (readyClient) => {
     void commandTarget
       ?.create(timerCommand.toJSON())
       .catch((err) => console.error('Failed to register /timer:', err));
+    void commandTarget
+      ?.create(fractalCommand.toJSON())
+      .catch((err) => console.error('Failed to register /fractal:', err));
     void commandTarget
       ?.create(startCommand.toJSON())
       .then(() => console.log(`Respect Game commands registered (${guildId ? `guild ${guildId}` : 'global'})`))

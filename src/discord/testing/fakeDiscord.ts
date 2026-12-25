@@ -46,7 +46,7 @@
 // roster. Test fixtures that care about this should include at least one
 // `{ bot: true }` member so that filter is exercised, not merely assumed.
 
-import { ChannelType, Client, Collection, Events } from 'discord.js';
+import { ChannelType, Client, Collection, Events, PermissionsBitField } from 'discord.js';
 import type {
   AnyThreadChannel,
   ButtonInteraction,
@@ -101,6 +101,16 @@ export interface FakeChatInputOptions {
   channel?: AnyThreadChannel | FakeNonThreadChannel | null;
   guildId?: string | null;
   userId?: string;
+}
+
+export interface FakeFractalOptions {
+  sub: string;
+  userId: string;
+  channel?: AnyThreadChannel | FakeNonThreadChannel | null;
+  /** The person the command is about. */
+  person?: { id: string; bot?: boolean };
+  intro?: boolean;
+  permissions?: bigint[];
 }
 
 export interface FakeButtonOptions {
@@ -238,6 +248,39 @@ export function fakeDiscord() {
     return interaction as unknown as ChatInputCommandInteraction;
   }
 
+  function makeFractalInteraction(opts: FakeFractalOptions): ChatInputCommandInteraction {
+    const interaction = {
+      commandName: 'fractal',
+      isChatInputCommand: () => true as const,
+      isButton: () => false as const,
+      channel: opts.channel ?? null,
+      channelId: (opts.channel as { id?: string } | null | undefined)?.id ?? 'no-thread',
+      user: { id: opts.userId },
+      // The real class, so the check under test is the real bitfield check.
+      memberPermissions: new PermissionsBitField(opts.permissions ?? []),
+      options: {
+        getSubcommand: () => opts.sub,
+        getUser: () => {
+          if (!opts.person) throw new Error('fakeDiscord: this command was given no person');
+          return {
+            id: opts.person.id,
+            displayName: `User ${opts.person.id}`,
+            bot: opts.person.bot ?? false,
+          };
+        },
+        getBoolean: () => opts.intro ?? null,
+      },
+      deferReply: async (payload: unknown) => {
+        calls.push({ type: 'deferReply', payload });
+      },
+      editReply: async (content: unknown) => {
+        calls.push({ type: 'editReply', content });
+        return {};
+      },
+    };
+    return interaction as unknown as ChatInputCommandInteraction;
+  }
+
   function makeButtonInteraction(opts: FakeButtonOptions): ButtonInteraction {
     const interaction = {
       customId: opts.customId,
@@ -288,6 +331,7 @@ export function fakeDiscord() {
     makeNonThreadChannel,
     makeParentChannel,
     makeChatInputInteraction,
+    makeFractalInteraction,
     makeButtonInteraction,
     makeClient,
     dispatch: dispatchInteraction,

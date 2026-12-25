@@ -8,11 +8,16 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  addPerson,
   castVote,
   finalRanking,
   type GameState,
   type Participant,
   type RankedMember,
+  removePerson,
+  type RosterRefusal,
+  settleRound,
+  type SettleOutcome,
   startSession,
   type VoteOutcome,
   votesNeeded as computeVotesNeeded,
@@ -78,27 +83,168 @@ export async function castFractalVote(
     candidateDiscordId: params.candidateDiscordId,
   });
 
+  const ranking = await saveOutcome(params.sessionId, levelBefore, outcome, ctx);
+  return { ...outcome, sessionId: params.sessionId, ranking };
+}
+
+/** Saves a level that was just decided and, if that ended the game, the
+ * scores. Returns the ranking when the game is over. */
+async function saveOutcome(
+  sessionId: string,
+  level: number,
+  outcome: SettleOutcome,
+  ctx: GameActionContext,
+): Promise<RankedMember[] | null> {
   if (outcome.roundWinnerId) {
     if (outcome.roundVoteLog) {
       await writeVoteLog({
-        sessionId: params.sessionId,
-        level: levelBefore,
+        sessionId,
+        level,
         winnerDiscordId: outcome.roundWinnerId,
         entries: outcome.roundVoteLog,
       });
     }
     await repo.resolveRound(ctx.supabase, {
-      sessionId: params.sessionId,
-      level: levelBefore,
+      sessionId,
+      level,
       winnerDiscordId: outcome.roundWinnerId,
     });
   }
 
-  let ranking: RankedMember[] | null = null;
-  if (outcome.sessionComplete) {
-    ranking = finalRanking(outcome.state);
-    await repo.completeSession(ctx.supabase, { sessionId: params.sessionId, ranking });
-  }
+  if (!outcome.sessionComplete) return null;
+  const ranking = finalRanking(outcome.state);
+  await repo.completeSession(ctx.supabase, { sessionId, ranking });
+  return ranking;
+}
 
-  return { ...outcome, sessionId: params.sessionId, ranking };
+// Host rescue. Each of these saves first and returns the new state after, the
+// same order as a vote. None of them picks a winner: a level is only ever
+// decided by the votes the room cast.
+
+interface OpenGame {
+  sessionId: string;
+  state: GameState;
+}
+
+/** What a rescue changed, including a level or a whole game that the votes
+ * already cast turned out to decide. */
+export type RescueOutcome = SettleOutcome & {
+  ranking: RankedMember[] | null;
+  refused?: RosterRefusal;
+};
+
+const unchanged = (state: GameState, refused?: RosterRefusal): RescueOutcome => ({
+  state,
+  roundWinnerId: null,
+  sessionComplete: false,
+  ranking: null,
+  refused,
+});
+
+export async function pauseFractal(game: OpenGame, ctx: GameActionContext): Promise<RescueOutcome> {
+  await repo.updateSession(ctx.supabase, game.sessionId, { status: 'paused' });
+  return unchanged({ ...game.state, status: 'paused' });
+}
+
+export async function resumeFractal(
+  game: OpenGame,
+  ctx: GameActionContext,
+): Promise<RescueOutcome> {
+  await repo.updateSession(ctx.supabase, game.sessionId, { status: 'active' });
+  // Somebody may have been removed during the pause.
+  const settled = settleRound({ ...game.state, status: 'active' });
+  const ranking = await saveOutcome(game.sessionId, game.state.currentLevel, settled, ctx);
+  return { ...settled, ranking };
+}
+
+export async function resetFractalVotes(
+  game: OpenGame,
+  ctx: GameActionContext,
+): Promise<RescueOutcome> {
+  const { sessionId, state } = game;
+  await repo.clearVotes(ctx.supabase, { sessionId, level: state.currentLevel });
+  return unchanged({ ...state, votes: {}, ...(state.voteLog ? { voteLog: [] } : {}) });
+}
+
+export async function removeFractalPerson(
+  game: OpenGame,
+  discordId: string,
+  ctx: GameActionContext,
+): Promise<RescueOutcome> {
+  const { sessionId, state } = game;
+  const { state: next, refused } = removePerson(state, discordId);
+  if (refused) return unchanged(state, refused);
+
+  await repo.markRemoved(ctx.supabase, { sessionId, discordId });
+  await repo.clearVotes(ctx.supabase, { sessionId, level: state.currentLevel, discordId });
+  await saveRoom(sessionId, next, ctx);
+  const settled = settleRound(next);
+  const ranking = await saveOutcome(sessionId, state.currentLevel, settled, ctx);
+  return { ...settled, ranking };
+}
+
+export async function addFractalPerson(
+  game: OpenGame,
+  person: Participant,
+  introOnly: boolean,
+  ctx: GameActionContext,
+  /** Runs once the person is known to fit and before anything is saved. If it
+   * throws, nothing changed. */
+  letIn: () => Promise<void> = async () => {},
+): Promise<RescueOutcome> {
+  const { sessionId, state } = game;
+  const { state: next, refused } = addPerson(state, person, introOnly);
+  if (refused) return unchanged(state, refused);
+  await letIn();
+
+  await repo.saveLatePerson(ctx.supabase, {
+    sessionId,
+    person,
+    // A level holder who comes back is still ranked, whatever was asked.
+    introOnly: introOnly && !state.leftIds?.includes(person.discordId),
+  });
+  await saveRoom(sessionId, next, ctx);
+  return unchanged(next);
+}
+
+/** The head count and the votes the open level now needs. */
+async function saveRoom(
+  sessionId: string,
+  state: GameState,
+  ctx: GameActionContext,
+): Promise<void> {
+  await repo.updateSession(ctx.supabase, sessionId, {
+    participant_count: state.participants.length,
+  });
+  await repo.openRound(ctx.supabase, {
+    sessionId,
+    level: state.currentLevel,
+    votesNeeded: computeVotesNeeded(state),
+  });
+}
+
+export async function changeFractalHost(
+  sessionId: string,
+  discordId: string,
+  ctx: GameActionContext,
+): Promise<void> {
+  await repo.updateSession(ctx.supabase, sessionId, { facilitator_discord_id: discordId });
+}
+
+/** Ends a game early. Writes no fractal_scores at all: those rows are what a
+ * human reads when building an onchain award, and an unfinished ranking is not
+ * one. Levels already decided stay in discord_fractal_rounds.
+ *
+ * The status is 'completed' because the ZAO OS dashboard knows only active,
+ * paused and completed (spec 2026-09-01 section 5.2); the note says why there
+ * are no scores. */
+export async function endFractalEarly(
+  game: OpenGame,
+  ctx: GameActionContext,
+): Promise<void> {
+  await repo.updateSession(ctx.supabase, game.sessionId, {
+    status: 'completed',
+    completed_at: new Date().toISOString(),
+    notes: `Ended early by the host or an admin at level ${game.state.currentLevel}. No scores were saved.`,
+  });
 }

@@ -89,7 +89,11 @@ export function memorySupabase() {
   }
 
   const insertRow = (table: string, row: Row): Row => {
-    const stored = { id: `${table}-${++ids}`, ...structuredClone(row) };
+    // Postgres answers null, not undefined, for a column nobody set.
+    const empty = Object.fromEntries(
+      [...(schema.tables.get(table)?.columns.keys() ?? [])].map((c) => [c, null]),
+    );
+    const stored = { ...empty, id: `${table}-${++ids}`, ...structuredClone(row) };
     rowsOf(table).push(stored);
     return stored;
   };
