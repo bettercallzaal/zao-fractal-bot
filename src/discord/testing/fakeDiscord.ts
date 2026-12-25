@@ -209,6 +209,7 @@ export function fakeDiscord() {
       isChatInputCommand: () => true as const,
       isButton: () => false as const,
       channel: opts.channel ?? null,
+      channelId: (opts.channel as { id?: string } | null | undefined)?.id ?? 'no-thread',
       guildId: opts.guildId ?? 'guild-1',
       user: { id: opts.userId ?? 'facilitator-1' },
       options: {
@@ -244,8 +245,11 @@ export function fakeDiscord() {
       isButton: () => true as const,
       user: { id: opts.userId },
       channel: opts.channel ?? null,
-      reply: async (payload: unknown) => {
-        calls.push({ type: 'reply', payload });
+      deferUpdate: async () => {
+        calls.push({ type: 'deferUpdate' });
+      },
+      followUp: async (payload: unknown) => {
+        calls.push({ type: 'followUp', payload });
         return {};
       },
     };

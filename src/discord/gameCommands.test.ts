@@ -366,7 +366,7 @@ describe('handleVote via registerGameCommands', () => {
     // round open until everyone has spoken, majority or not.
     await vote('v1', 'v3');
     await vote('v2', 'v3');
-    expect(discord.calls.filter((c) => c.type === 'reply')).toHaveLength(2);
+    expect(discord.calls.filter((c) => c.type === 'followUp')).toHaveLength(2);
     expect(
       discord.calls.filter((c) => c.type === 'send' && c.threadId === 'thread-vote'),
     ).toHaveLength(1); // still just the /start prompt - no round has resolved
@@ -375,7 +375,7 @@ describe('handleVote via registerGameCommands', () => {
     // a strict majority - so the round advances.
     await vote('v3', 'v1');
 
-    const replies = discord.calls.filter((c) => c.type === 'reply');
+    const replies = discord.calls.filter((c) => c.type === 'followUp');
     expect(replies).toHaveLength(3);
     const lastReplyContent = (replies[2].payload as { content: string }).content;
     expect(lastReplyContent).toBe('<@v3> voted for <@v1>');
